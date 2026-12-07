@@ -28,4 +28,4 @@ from annual reports, entered by hand. Delisted companies use approximate built-i
 - Desktop: `cd desktop && python3 TCF_Time_machine.py` (add `--refresh-data` to download fresh Yahoo data)
 - Analysis: copy `analysis/*` next to `desktop/TCF_Time_machine.py`, `pip install pandas matplotlib`, run `python3 tcf_factor_backtest.py`
 
-Group: Abigail, Doga, Prionty, Subangki.
+Group: Abigail, Doga, Prionty, Subangki Velmahiban.
