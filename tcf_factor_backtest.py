@@ -23,7 +23,8 @@ DATA
   values from the last annual report published before each decision date, built into the game.
 
 METHOD (base case)
-  Decision dates: 30-Jun-2008, 30-Jun-2014, 31-Dec-2019, 31-Dec-2021 (four different market regimes).
+  Decision dates: eight periods in different regimes - 30-Jun-2008, 30-Jun-2011, 30-Jun-2014, 31-Dec-2015,
+  31-Dec-2017, 31-Dec-2019, 31-Dec-2021, 31-Dec-2022.  Plus a price-only test at every 31 December, 2007-2024.
   Universe: the large Canadian companies with point-in-time fundamentals in each period.
   Formation: rank the universe on one factor (or the average percentile rank of all six for COMBINED);
              buy the top 5 in equal weights.
@@ -62,10 +63,12 @@ def load_game():
 T = load_game()
 T.yahoo_bootstrap([] if os.path.exists(T.YAHOO_CACHE) else ["--no-yahoo"])   # never downloads from here
 SCENARIOS = [T.Scenario(raw) for raw in T.RAW_SCENARIOS]
-ORDER = ["gfc", "oil2014", "covid", "hikes2022"]
-SCENARIOS.sort(key=lambda s: ORDER.index(s.raw["id"]))
-LABEL = {"gfc": "2008-09 Financial crisis", "oil2014": "2014-15 Oil collapse", "covid": "2020 COVID crash",
-         "hikes2022": "2022 Inflation & hikes"}
+SCENARIOS.sort(key=lambda s: T.SCN_T0[s.raw["id"]])
+ORDER = [s.raw["id"] for s in SCENARIOS]
+LABEL = {"gfc": "2008-09 Financial crisis", "euro2011": "2011-12 Euro crisis", "oil2014": "2014-15 Oil collapse",
+         "oil2016": "2016 Commodity rebound", "selloff2018": "2018 Rate hikes & Q4 sell-off", "covid": "2020 COVID crash",
+         "hikes2022": "2022 Inflation & hikes", "rates2023": "2023 Banking scare & AI rally"}
+NP = len(SCENARIOS)
 STRATS = T.FACTOR_KEYS + ["COMBINED"]
 ALL = STRATS + ["EQUAL-WEIGHT UNIVERSE", "S&P/TSX"]
 
@@ -177,18 +180,18 @@ def main():
     summ = []
     for s in ALL:
         ms = [base[(scn.raw["id"], s)] for scn in SCENARIOS]
-        summ.append([s, pct(sum(m["ret"] for m in ms) / 4), pct(sum(m["active"] for m in ms) / 4),
+        summ.append([s, pct(sum(m["ret"] for m in ms) / NP), pct(sum(m["active"] for m in ms) / NP),
                      sum(1 for m in ms if m["active"] > 0) if s != "S&P/TSX" else "-",
-                     round(sum(m["sharpe"] for m in ms) / 4, 2), pct(min(m["mdd"] for m in ms)),
-                     pct(sum(m["turnover"] for m in ms) / 4), pct(sum(m["cost"] for m in ms) / 4)])
-    write_csv("table2_summary.csv", ["Strategy", "Avg return %", "Avg active pp", "Periods beating TSX (of 4)", "Avg Sharpe",
+                     round(sum(m["sharpe"] for m in ms) / NP, 2), pct(min(m["mdd"] for m in ms)),
+                     pct(sum(m["turnover"] for m in ms) / NP), pct(sum(m["cost"] for m in ms) / NP)])
+    write_csv("table2_summary.csv", ["Strategy", "Avg return %", "Avg active pp", "Periods beating TSX (of {})".format(NP), "Avg Sharpe",
                                      "Worst drawdown %", "Avg turnover %", "Avg costs %"], summ)
 
     # ---- 3. rank information coefficients
     icrows = []
     for s in STRATS:
         vals = [ic(scn, s) for scn in SCENARIOS]
-        icrows.append([s] + [round(v, 2) for v, _ in vals] + [round(sum(v for v, _ in vals) / 4, 2)])
+        icrows.append([s] + [round(v, 2) for v, _ in vals] + [round(sum(v for v, _ in vals) / NP, 2)])
     write_csv("table3_rank_ic.csv", ["Strategy"] + [LABEL[i] for i in ORDER] + ["Average"], icrows)
 
     # ---- 4. sensitivity: portfolio size, rebalancing, trading costs
@@ -199,8 +202,8 @@ def main():
                 for s in ["COMBINED", "MOMENTUM", "LOW VOL", "PROFITABILITY", "VALUE"]:
                     ms = [run(scn, s, n, reb, c)[0] for scn in SCENARIOS]
                     sens.append([s, n, "quarterly" if reb else "buy & hold", c * 1e4,
-                                 pct(sum(m["active"] for m in ms) / 4), round(sum(m["sharpe"] for m in ms) / 4, 2),
-                                 pct(sum(m["turnover"] for m in ms) / 4), pct(sum(m["cost"] for m in ms) / 4)])
+                                 pct(sum(m["active"] for m in ms) / NP), round(sum(m["sharpe"] for m in ms) / NP, 2),
+                                 pct(sum(m["turnover"] for m in ms) / NP), pct(sum(m["cost"] for m in ms) / NP)])
     write_csv("table4_sensitivity.csv", ["Strategy", "Stocks", "Rebalancing", "Cost bp", "Avg active pp", "Avg Sharpe",
                                          "Avg turnover %", "Avg costs %"], sens)
 
@@ -209,8 +212,8 @@ def main():
     for s in STRATS:
         a = [base[(scn.raw["id"], s)] for scn in SCENARIOS]
         b = [run(scn, s, ex_energy=True)[0] for scn in SCENARIOS]
-        ips.append([s, pct(sum(m["active"] for m in a) / 4), pct(sum(m["active"] for m in b) / 4),
-                    round(sum(m["sharpe"] for m in a) / 4, 2), round(sum(m["sharpe"] for m in b) / 4, 2)])
+        ips.append([s, pct(sum(m["active"] for m in a) / NP), pct(sum(m["active"] for m in b) / NP),
+                    round(sum(m["sharpe"] for m in a) / NP, 2), round(sum(m["sharpe"] for m in b) / NP, 2)])
     write_csv("table5_ips_ex_energy.csv", ["Strategy", "Avg active pp (all sectors)", "Avg active pp (IPS: no Energy)",
                                            "Avg Sharpe (all)", "Avg Sharpe (no Energy)"], ips)
 
@@ -228,23 +231,56 @@ def main():
     for s in ["MOMENTUM", "LOW VOL", "EQUAL-WEIGHT UNIVERSE"]:
         for n in ((5, 10) if s != "EQUAL-WEIGHT UNIVERSE" else (0,)):
             ms = [run(scn, s, n, full=True)[0] for scn in SCENARIOS]
-            frows.append([s, n or "all", ] + [pct(m["active"]) for m in ms] + [pct(sum(m["active"] for m in ms) / 4),
-                                                round(sum(m["sharpe"] for m in ms) / 4, 2)])
+            frows.append([s, n or "all", ] + [pct(m["active"]) for m in ms] + [pct(sum(m["active"] for m in ms) / NP),
+                                                round(sum(m["sharpe"] for m in ms) / NP, 2)])
     write_csv("table7_full_universe.csv", ["Strategy", "Stocks"] + [LABEL[i] + " active pp" for i in ORDER] + ["Avg active pp", "Avg Sharpe"], frows)
     print("  full universe sizes:", [len(universe(scn, full=True)) for scn in SCENARIOS])
 
-    figures(base, icrows, sens, vrows)
+    # ---- 8. every year since 2008: price-only screens on ~75 large Canadian stocks (formed each 31 December)
+    years = T.yearly_years()
+    yrows, ysum = [], []
+    if years:
+        for y in years:
+            r = {k: T.yearly_run(y, k, 5, True) for k in T.YEARLY_STRATS}
+            yrows.append([y, pct(r["EQUAL WEIGHT"]["tsx"])] + [pct(r[k]["ret"]) for k in T.YEARLY_STRATS] +
+                         [pct(r[k]["active"]) for k in T.YEARLY_STRATS] + [r["EQUAL WEIGHT"]["n"]] +
+                         ["; ".join(x.replace(".TO", "") for x in r[k]["picks"]) for k in ("MOMENTUM", "LOW VOL")])
+        write_csv("table8_yearly.csv", ["Holding year", "S&P/TSX %"] + [k.title() + " %" for k in T.YEARLY_STRATS] +
+                  [k.title() + " active pp" for k in T.YEARLY_STRATS] + ["Universe", "Momentum picks", "Low-vol picks"], yrows)
+        for k in T.YEARLY_STRATS:
+            for n in ((5, 10, 20) if k != "EQUAL WEIGHT" else (0,)):
+                for reb in (True, False):
+                    for exe in (False, True):
+                        rs = [T.yearly_run(y, k, n, reb, ex_energy=exe) for y in years]
+                        act = [r["active"] for r in rs]
+                        m, sd = sum(act) / len(act), T.stdev(act)
+                        tstat = m / (sd / math.sqrt(len(act))) if sd > 0 else 0
+                        ysum.append([k, n or "all", "quarterly" if reb else "buy & hold", "no Energy" if exe else "all", len(act),
+                                     pct(m), round(pct(sd), 2), round(tstat, 2), sum(1 for a in act if a > 0),
+                                     round(sum(r["sharpe"] for r in rs) / len(rs), 2), pct(min(r["mdd"] for r in rs)),
+                                     pct(sum(r["turnover"] for r in rs) / len(rs))])
+        write_csv("table9_yearly_summary.csv", ["Strategy", "Stocks", "Rebalancing", "Sectors", "Years", "Avg active pp",
+                                                "Std dev pp", "t-stat", "Years beating TSX", "Avg Sharpe", "Worst drawdown %",
+                                                "Avg turnover %"], ysum)
+        print("  every-year test: {} years ({}-{}), {} stocks".format(len(years), years[0], years[-1], len(T.YEARLY.get("stocks", {}))))
+
+    figures(base, icrows, sens, vrows, yrows)
     print("\nSUMMARY (base case: top 5, equal weight, quarterly rebalance, 10 bp costs)")
     print("{:<24}{:>10}{:>10}{:>8}{:>9}{:>10}".format("Strategy", "Avg ret", "Active", "Beat", "Sharpe", "Turnover"))
     for r in summ:
         print("{:<24}{:>9.1f}%{:>9.1f}pp{:>6}{:>9.2f}{:>9.0f}%".format(r[0], r[1], r[2], str(r[3]), r[4], r[6]))
+    if ysum:
+        print("\nEVERY YEAR (price-only, quarterly rebalance, all sectors)")
+        for r in ysum:
+            if r[2] == "quarterly" and r[3] == "all":
+                print("  {:<13}{:>4} stocks  avg {:+6.1f} pp  t={:5.2f}  beat {}/{}".format(r[0], str(r[1]), r[5], r[7], r[8], r[4]))
     print("\nRank IC by period:")
     for r in icrows:
         print("  {:<16}".format(r[0]) + "".join("{:>8.2f}".format(v) for v in r[1:]))
     print("\nTables and figures written to", OUT)
 
 
-def figures(base, icrows, sens, vrows):
+def figures(base, icrows, sens, vrows, yrows=None):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -258,7 +294,7 @@ def figures(base, icrows, sens, vrows):
 
     # Fig 1: average active return by strategy
     strat = STRATS + ["EQUAL-WEIGHT UNIVERSE"]
-    act = [100 * sum(base[(s.raw["id"], k)]["active"] for s in SCENARIOS) / 4 for k in strat]
+    act = [100 * sum(base[(s.raw["id"], k)]["active"] for s in SCENARIOS) / NP for k in strat]
     fig, ax = plt.subplots(figsize=(7.5, 3.6))
     ax.barh(strat[::-1], act[::-1], color=[accent if v > 0 else grey for v in act[::-1]])
     ax.axvline(0, color=ink, lw=0.8)
@@ -273,9 +309,9 @@ def figures(base, icrows, sens, vrows):
 
     # Fig 2: Sharpe heatmap strategy x period
     data = [[base[(s.raw["id"], k)]["sharpe"] for s in SCENARIOS] for k in STRATS + ["EQUAL-WEIGHT UNIVERSE", "S&P/TSX"]]
-    fig, ax = plt.subplots(figsize=(7.5, 4.2))
+    fig, ax = plt.subplots(figsize=(9, 4.6))
     im = ax.imshow(data, cmap="PuOr", vmin=-3, vmax=3, aspect="auto")
-    ax.set_xticks(range(4), [LABEL[i] for i in ORDER], fontsize=8)
+    ax.set_xticks(range(NP), [LABEL[i].replace(" ", "\n", 1) for i in ORDER], fontsize=7)
     ax.set_yticks(range(len(data)), STRATS + ["EQUAL-WEIGHT UNIV.", "S&P/TSX"], fontsize=8)
     for i, row in enumerate(data):
         for j, v in enumerate(row):
@@ -286,17 +322,17 @@ def figures(base, icrows, sens, vrows):
     fig.savefig(os.path.join(OUT, "fig2_sharpe_heatmap.png"), dpi=200)
     plt.close(fig)
 
-    # Fig 3: rank IC per factor and period
-    fig, ax = plt.subplots(figsize=(7.5, 3.6))
-    wbar = 0.2
-    for j in range(4):
-        ax.bar([i + (j - 1.5) * wbar for i in range(len(icrows))], [r[1 + j] for r in icrows], wbar,
-               label=LABEL[ORDER[j]], color=["#3c1f5c", "#8e3fb4", "#d17cc4", "#b9adc9"][j])
-    ax.axhline(0, color=ink, lw=0.8)
-    ax.set_xticks(range(len(icrows)), [r[0] for r in icrows], fontsize=8)
-    ax.set_ylabel("Rank IC (score vs next-year return)")
-    ax.set_title("Does the factor score rank next year's winners? Rank information coefficient")
-    ax.legend(fontsize=7, ncol=4, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.12))
+    # Fig 3: rank IC per factor and period (heatmap)
+    fig, ax = plt.subplots(figsize=(9, 3.8))
+    vals = [r[1:1 + NP] for r in icrows]
+    im = ax.imshow(vals, cmap="PuOr", vmin=-0.8, vmax=0.8, aspect="auto")
+    ax.set_xticks(range(NP), [LABEL[i].replace(" ", "\n", 1) for i in ORDER], fontsize=7)
+    ax.set_yticks(range(len(icrows)), [r[0] for r in icrows], fontsize=8)
+    for i, row in enumerate(vals):
+        for j, v in enumerate(row):
+            ax.text(j, i, "{:.2f}".format(v), ha="center", va="center", fontsize=8, color="white" if abs(v) > 0.5 else ink)
+    ax.set_title("Rank IC: does the factor score order next year's returns? (|IC| > 0.5 stands out from noise)")
+    fig.colorbar(im, ax=ax, shrink=0.8)
     fig.tight_layout()
     fig.savefig(os.path.join(OUT, "fig3_rank_ic.png"), dpi=200)
     plt.close(fig)
@@ -318,7 +354,8 @@ def figures(base, icrows, sens, vrows):
 
     # Fig 5: ex-ante vs realised volatility
     fig, ax = plt.subplots(figsize=(5.2, 4.2))
-    cols = {LABEL[i]: c for i, c in zip(ORDER, ["#3c1f5c", "#8e3fb4", "#d17cc4", "#9a8fb0"])}
+    palette = ["#2b1240", "#4b2a7a", "#6c3fa8", "#8e3fb4", "#b45fc9", "#d17cc4", "#e2a3d8", "#9a8fb0"]
+    cols = {LABEL[i]: c for i, c in zip(ORDER, palette)}
     for per in cols:
         pts = [(r[2], r[3]) for r in vrows if r[0] == per and r[2] is not None]
         ax.scatter([p[0] for p in pts], [p[1] for p in pts], color=cols[per], label=per, s=24)
@@ -333,6 +370,22 @@ def figures(base, icrows, sens, vrows):
     fig.tight_layout()
     fig.savefig(os.path.join(OUT, "fig5_exante_vs_realised.png"), dpi=200)
     plt.close(fig)
+
+    # Fig 6: every-year active return of the price-only screens
+    if yrows:
+        fig, ax = plt.subplots(figsize=(9, 3.6))
+        yrs = [r[0] for r in yrows]
+        wbar = 0.38
+        for j, (lab, idx, col) in enumerate((("Momentum (top 5)", 5, accent), ("Low volatility (top 5)", 6, grey))):
+            ax.bar([i + (j - 0.5) * wbar for i in range(len(yrs))], [r[idx] for r in yrows], wbar, label=lab, color=col)
+        ax.axhline(0, color=ink, lw=0.8)
+        ax.set_xticks(range(len(yrs)), [str(y) for y in yrs], fontsize=7)
+        ax.set_ylabel("Return minus S&P/TSX, pp")
+        ax.set_title("Every year since {}: price-only screens vs the S&P/TSX".format(yrs[0]))
+        ax.legend(fontsize=8, frameon=False)
+        fig.tight_layout()
+        fig.savefig(os.path.join(OUT, "fig6_yearly_active.png"), dpi=200)
+        plt.close(fig)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ STOCK SELECTION
   TERM QUIZ           - sector vocabulary.
 PORTFOLIO MANAGEMENT
   TIME MACHINE        - top-down sector rotation from the macro picture at a mystery date.
-  PORTFOLIO ARCHITECT - weights at one point in time; a mandatory, graded market shock.
+  PORTFOLIO ARCHITECT - weights at one point in time; what happened next; Brinson attribution.
   PORTFOLIO MANAGER   - "hold or fold" over four quarters, vs buy-and-hold; behaviour coach.
 RISK
   RISK DESK           - measure the REAL TCF book: VaR, stress tests, attribution, IPS pitches.
@@ -48,6 +48,8 @@ arcade font.  F2 = mute.
 """
 
 import array
+import base64
+import io
 import asyncio
 import time
 import datetime
@@ -2245,17 +2247,25 @@ def heart(surf, x, y, scale=3, color=PINK):
 #  FONTS & TEXT
 # ------------------------------------------------------------------
 _FONTS = {}
+# Atkinson Hyperlegible (Braille Institute of America, SIL Open Font License 1.1) - a typeface designed for
+# legibility, embedded so the game looks the same on every computer and in the browser.
+_FONT_TTF = {}
+
+
+def _font_bytes(weight):
+    if weight not in _FONT_TTF:
+        _FONT_TTF[weight] = base64.b64decode(ATKINSON_REGULAR_B64 if weight == "regular" else ATKINSON_BOLD_B64)
+    return _FONT_TTF[weight]
 
 
 def font(size):
     if size not in _FONTS:
         f = None
-        for fn in ("PressStart2P-Regular.ttf", "PressStart2P.ttf"):
-            p = os.path.join(HERE, fn)
-            if os.path.exists(p):
-                f = pygame.font.Font(p, max(6, int(size * 0.6)))
-                break
         eff = size + 3 if size <= 12 else (size + 2 if size < 18 else size + 1)   # larger text for legibility
+        try:                                    # body text regular, headings and big numbers bold
+            f = pygame.font.Font(io.BytesIO(_font_bytes("bold" if size >= 14 else "regular")), eff)
+        except Exception:
+            f = None
         if f is None:
             try:
                 name = None if WEB else pygame.font.match_font("arial,helvetica,helveticaneue,segoeui,liberationsans,dejavusans,verdana", bold=True)
@@ -2697,20 +2707,126 @@ def yahoo_download(log):
     return out
 
 
+# ---------------------------------------------------------------- EVERY-YEAR PRICE TEST (2008 onward)
+#  A fixed list of large Canadian companies still listed today (so: survivors - see the report's limitations).
+#  Only prices are needed, so the price-based screens (12-2 momentum, low volatility, equal weight) can be tested
+#  at every year-end, not only in the eight full periods.
+YEARLY_FIRST, YEARLY_LAST = 2008, 2025            # holding years; decision date = 31 December of the year before
+YEARLY_UNIVERSE = {
+    "RY.TO": "Financials", "TD.TO": "Financials", "BNS.TO": "Financials", "BMO.TO": "Financials", "CM.TO": "Financials",
+    "NA.TO": "Financials", "MFC.TO": "Financials", "SLF.TO": "Financials", "GWO.TO": "Financials", "POW.TO": "Financials",
+    "IFC.TO": "Financials", "FFH.TO": "Financials", "BN.TO": "Financials", "X.TO": "Financials", "IAG.TO": "Financials",
+    "ENB.TO": "Energy", "TRP.TO": "Energy", "SU.TO": "Energy", "CNQ.TO": "Energy", "IMO.TO": "Energy", "CVE.TO": "Energy",
+    "TOU.TO": "Energy", "ARX.TO": "Energy", "CCO.TO": "Energy", "PPL.TO": "Energy", "CPX.TO": "Utilities",
+    "ABX.TO": "Materials", "AEM.TO": "Materials", "K.TO": "Materials", "WPM.TO": "Materials", "FNV.TO": "Materials",
+    "FM.TO": "Materials", "LUN.TO": "Materials", "TECK-B.TO": "Materials", "NTR.TO": "Materials", "CCL-B.TO": "Materials",
+    "CNR.TO": "Industrials", "CP.TO": "Industrials", "WCN.TO": "Industrials", "TFII.TO": "Industrials", "CAE.TO": "Industrials",
+    "ATRL.TO": "Industrials", "STN.TO": "Industrials", "WSP.TO": "Industrials", "FTT.TO": "Industrials", "TIH.TO": "Industrials",
+    "AC.TO": "Industrials", "CSU.TO": "Info Tech", "OTEX.TO": "Info Tech", "GIB-A.TO": "Info Tech", "DSG.TO": "Info Tech",
+    "BB.TO": "Info Tech", "SHOP.TO": "Info Tech", "T.TO": "Telecom", "BCE.TO": "Telecom", "RCI-B.TO": "Telecom",
+    "QBR-B.TO": "Telecom", "FTS.TO": "Utilities", "EMA.TO": "Utilities", "H.TO": "Utilities", "AQN.TO": "Utilities",
+    "CU.TO": "Utilities", "L.TO": "Cons. Staples", "MRU.TO": "Cons. Staples", "ATD.TO": "Cons. Staples", "WN.TO": "Cons. Staples",
+    "SAP.TO": "Cons. Staples", "DOL.TO": "Cons. Discr.", "CTC-A.TO": "Cons. Discr.", "MG.TO": "Cons. Discr.",
+    "GIL.TO": "Cons. Discr.", "QSR.TO": "Cons. Discr.", "ATZ.TO": "Cons. Discr.", "REI-UN.TO": "Real Estate",
+    "CAR-UN.TO": "Real Estate", "GRT-UN.TO": "Real Estate", "FCR-UN.TO": "Real Estate", "AP-UN.TO": "Real Estate",
+}
+YEARLY = {}                      # {"tsx": {year: [12 monthly returns]}, "stocks": {symbol: {year: {"r": [...], "m": mom12-2, "v": vol}}}}
+
+
+def _month_ends(series):
+    """Last value of each calendar month: {(year, month): value}."""
+    out = {}
+    for ts, v in series.dropna().items():
+        out[(ts.year, ts.month)] = float(v)
+    return out
+
+
+def yearly_compute(adj, year):
+    """Price-only inputs for holding year `year` (decision date 31 Dec of year-1): 12 monthly returns, 12-2 momentum,
+    trailing 1-year daily volatility. None if the stock was not trading for the whole window."""
+    me = _month_ends(adj)
+    seq = []
+    for k in range(-12, 13):                        # month-ends Dec(y-2) ... Dec(y)
+        yy, mm = year - 1 + (12 + k - 1) // 12, (12 + k - 1) % 12 + 1
+        seq.append(me.get((yy, mm)))
+    if None in seq:
+        return None
+    t0 = 12                                         # index of Dec(y-1)
+    rets = [seq[t0 + i + 1] / seq[t0 + i] - 1 for i in range(12)]
+    mom = seq[t0 - 1] / seq[0] - 1                  # month -12 to month -1 end (skips the most recent month)
+    d0 = datetime.date(year - 1, 12, 31)
+    hist = adj[adj.index.date <= d0].dropna().iloc[-253:]
+    r = [math.log(hist.iloc[i + 1] / hist.iloc[i]) for i in range(len(hist) - 1)] if len(hist) > 200 else []
+    vol = stdev(r) * math.sqrt(252) if r else None
+    if vol is None:
+        return None
+    return {"r": [round(x, 6) for x in rets], "m": round(mom, 6), "v": round(vol, 6)}
+
+
+def yearly_download(yf, log):
+    syms = sorted(YEARLY_UNIVERSE) + [YF_BENCH]
+    start, end = "{}-11-01".format(YEARLY_FIRST - 2), "{}-01-20".format(YEARLY_LAST + 1)
+    print("  every-year test: downloading {} symbols ({} to {})...".format(len(syms), start, end))
+    data = yf.download(syms, start=start, end=end, auto_adjust=False, actions=False, group_by="ticker", progress=False, threads=True)
+    out = {"tsx": {}, "stocks": {}, "sector": dict(YEARLY_UNIVERSE)}
+    try:
+        bench = data[YF_BENCH]["Close"].dropna()
+        bme = _month_ends(bench)
+        for y in range(YEARLY_FIRST, YEARLY_LAST + 1):
+            seq = [bme.get((y - 1, 12))] + [bme.get((y, m)) for m in range(1, 13)]
+            if None not in seq:
+                out["tsx"][str(y)] = [round(seq[i + 1] / seq[i] - 1, 6) for i in range(12)]
+    except Exception:
+        pass
+    for sym in syms[:-1]:
+        try:
+            adj = data[sym]["Adj Close"].dropna()
+        except Exception:
+            adj = None
+        if adj is None or not len(adj):
+            log.append("every-year {}: no prices on Yahoo".format(sym))
+            continue
+        per = {}
+        for y in range(YEARLY_FIRST, YEARLY_LAST + 1):
+            r = yearly_compute(adj, y)
+            if r:
+                per[str(y)] = r
+        if per:
+            out["stocks"][sym] = per
+    n = sum(1 for y in range(YEARLY_FIRST, YEARLY_LAST + 1) if str(y) in out["tsx"])
+    log.append("every-year test: {} stocks, {} years with benchmark".format(len(out["stocks"]), n))
+    return out
+
+
 def yahoo_bootstrap(argv):
     """Install yfinance if needed, then download & freeze Yahoo data before the game window opens."""
-    global YAHOO, DATA_SOURCE
+    global YAHOO, DATA_SOURCE, YEARLY
     if "--no-yahoo" in argv:
         return
-    if os.path.exists(YAHOO_CACHE) and ("--refresh-data" not in argv or WEB):
+    old = None
+
+    def use_old(why):
+        global YAHOO, DATA_SOURCE, YEARLY
+        if old:
+            YAHOO, DATA_SOURCE = old["scenarios"], "Yahoo Finance (frozen {})".format(old["meta"]["downloaded"])
+            YEARLY = old.get("yearly", {}) or {}
+            print(why + " Using the saved Yahoo data from {} instead.".format(old["meta"]["downloaded"]))
+        else:
+            print(why + " Using built-in approximate data.")
+    if os.path.exists(YAHOO_CACHE):
         try:
             with open(YAHOO_CACHE, encoding="utf-8") as f:
-                c = json.load(f)
-            YAHOO, DATA_SOURCE = c["scenarios"], "Yahoo Finance (frozen {})".format(c["meta"]["downloaded"])
+                old = json.load(f)
+        except Exception:
+            old = None
+    if old and ("--refresh-data" not in argv or WEB):
+        complete = all(r["id"] in old["scenarios"] for r in RAW_SCENARIOS) and (old.get("yearly") or {}).get("stocks")
+        if complete or WEB or "--keep-data" in argv:
+            YAHOO, DATA_SOURCE = old["scenarios"], "Yahoo Finance (frozen {})".format(old["meta"]["downloaded"])
+            YEARLY = old.get("yearly", {}) or {}
             print("Market data: " + DATA_SOURCE)
             return
-        except Exception:
-            pass
+        print("The saved Yahoo data is missing the newer periods - downloading again (one time).")
     if WEB:                                 # the browser cannot download: it uses the frozen file shipped with the page
         return
     print("=" * 70 + "\nSTEP 1 - Market data from Yahoo Finance\n" + "=" * 70)
@@ -2727,27 +2843,34 @@ def yahoo_bootstrap(argv):
         try:
             import yfinance  # noqa: F401
         except ImportError:
-            print("Could not install yfinance - the game will use its built-in approximate data.")
+            use_old("Could not install yfinance.")
             return
     log = []
     try:
         data = yahoo_download(log)
+        try:
+            import yfinance as yf
+            yearly = yearly_download(yf, log)
+        except Exception as e:
+            yearly = {}
+            log.append("every-year test: download failed ({})".format(type(e).__name__))
     except Exception as e:
-        print("Yahoo download failed ({}). Using built-in approximate data.".format(type(e).__name__))
+        use_old("Yahoo download failed ({}).".format(type(e).__name__))
         return
     if not any(d["stocks"] for d in data.values()):
-        print("Yahoo returned no usable data. Using built-in approximate data.")
+        use_old("Yahoo returned no usable data.")
         return
     stamp = datetime.date.today().isoformat()
     try:
         with open(YAHOO_CACHE, "w", encoding="utf-8") as f:
-            json.dump({"meta": {"downloaded": stamp, "source": "Yahoo Finance via yfinance", "benchmark": YF_BENCH}, "scenarios": data}, f)
+            json.dump({"meta": {"downloaded": stamp, "source": "Yahoo Finance via yfinance", "benchmark": YF_BENCH}, "scenarios": data,
+                       "yearly": yearly}, f)
         with open(YAHOO_LOG, "w", encoding="utf-8") as f:
             f.write("TCF Analyst Academy - Yahoo Finance download log ({})\n\n".format(stamp) + "\n".join(log))
     except OSError:
         pass
-    YAHOO, DATA_SOURCE = data, "Yahoo Finance (frozen {})".format(stamp)
-    print("\n".join(log[-4:]))
+    YAHOO, DATA_SOURCE, YEARLY = data, "Yahoo Finance (frozen {})".format(stamp), yearly
+    print("\n".join(log[-5:]))
     print("Saved to {}. Starting the game...".format(os.path.basename(YAHOO_CACHE)))
 
 
@@ -2821,6 +2944,476 @@ SECTOR_REVG = {"gfc": {"Energy": 10, "Materials": 20, "Financials": 8, "Industri
                          "Cons. Staples": 4, "Cons. Discr.": 4, "Telecom": 2, "Real Estate": 3},
                "hikes2022": {"Energy": 60, "Materials": 30, "Financials": 5, "Industrials": 12, "Info Tech": 30, "Utilities": 4,
                              "Cons. Staples": 4, "Cons. Discr.": 15, "Telecom": 3, "Real Estate": 2}}
+
+
+# ====================================================================================================
+#  FOUR MORE FULL PERIODS (2011, 2016, 2018, 2023) - same structure as the first four.
+#  Built-in prices/returns are approximate and are replaced by the frozen Yahoo Finance data when available.
+#  Fundamentals are APPROXIMATE training values from annual reports of the period - verify with Capital IQ.
+# ====================================================================================================
+RAW_SCENARIOS.extend([
+    {
+        "id": "euro2011",
+        "reveal_date": "June 30, 2011",
+        "reveal_title": "THE 2011 EURO CRISIS & US DOWNGRADE",
+        "reveal_text": "Greece was on the brink and US politicians were fighting over the debt ceiling. In August 2011 S&P cut the US "
+                       "credit rating for the first time, European bank stocks collapsed and gold hit a record US$1,900 before falling. "
+                       "Miners and energy producers slumped; telecoms, pipelines, utilities and consumer names held up as investors "
+                       "hunted for safety and yield.",
+        "quarters": ["Q3 2011", "Q4 2011", "Q1 2012", "Q2 2012"],
+        "macro": [
+            dict(rate=1.00, y10=3.10, cpi=3.7, oil=95, cad=1.03, unemp=7.4, gdp=3.6, tsx12=17),
+            dict(rate=1.00, y10=2.15, cpi=3.2, oil=79, cad=0.95, unemp=7.1, gdp=-0.4),
+            dict(rate=1.00, y10=1.94, cpi=2.9, oil=99, cad=0.98, unemp=7.5, gdp=3.5),
+            dict(rate=1.00, y10=2.11, cpi=2.6, oil=103, cad=1.00, unemp=7.2, gdp=1.8),
+            dict(rate=1.00, y10=1.74, cpi=2.0, oil=85, cad=0.98, unemp=7.2, gdp=1.9),
+        ],
+        "news": [
+            ["Europe debates a second bailout for a member state",
+             "US lawmakers deadlocked over the government's debt limit",
+             "Gold trading near record highs",
+             "Canadian banks report record profits",
+             "A Canadian smartphone maker is losing market share fast"],
+            ["A ratings agency downgrades US government debt",
+             "European bank shares plunge on sovereign-debt fears",
+             "Gold briefly tops US$1,900, then falls",
+             "US Fed pledges to keep rates near zero for two years"],
+            ["Europe agrees to enlarge its rescue fund",
+             "A smartphone maker writes down unsold tablets",
+             "Canadian housing market still strong",
+             "Oil climbs back near US$100"],
+            ["Europe's central bank floods banks with cheap 3-year loans",
+             "A member state completes a record debt restructuring",
+             "Stocks rally from their autumn lows",
+             "North American natural gas falls to a 10-year low"],
+            ["Bank of Canada hints that rate hikes may come later",
+             "Europe's crisis spreads to a big southern economy's banks",
+             "Gold miners hit by rising costs",
+             "Oil slides below US$85"],
+        ],
+        "bench_w": {"Financials": 30, "Energy": 26, "Materials": 22, "Industrials": 6, "Info Tech": 2,
+                    "Telecom": 5, "Utilities": 2, "Cons. Staples": 3, "Cons. Discr.": 4, "Real Estate": 2},
+        "sector_r": {"Energy": [-18, 9, -3, -12], "Materials": [-15, -8, -5, -12], "Financials": [-10, 7, 7, -6],
+                     "Industrials": [-8, 10, 5, -3], "Info Tech": [-15, -15, 5, -20], "Utilities": [-2, 6, -1, 2],
+                     "Cons. Staples": [3, 3, 2, 3], "Cons. Discr.": [-12, 3, 12, -5], "Telecom": [0, 7, 3, 4],
+                     "Real Estate": [-5, 7, 5, 2]},
+        "stocks": [
+            ("RIM", "Research In Motion", "Info Tech", 27.9, [-25, -30, 0, -49], 5, 0.0, 1.7, -55, 0.0, "Smartphone maker losing share to rivals"),
+            ("CSU", "Constellation Software", "Info Tech", 72.0, [5, 8, 5, 10], 30, 0.0, 0.6, 45, 0.3, "Serial acquirer of niche software businesses"),
+            ("RY", "Royal Bank of Canada", "Financials", 55.0, [-10, 8, 6, -7], 12, 3.9, 0.9, 5, None, "Largest Canadian bank"),
+            ("TD", "TD Bank", "Financials", 81.5, [-8, 4, 7, -5], 12, 3.4, 0.8, 10, None, "Big-5 bank with large US retail arm"),
+            ("MFC", "Manulife Financial", "Financials", 17.0, [-32, -5, 16, -17], 10, 3.0, 1.6, -10, 0.3, "Life insurer & wealth manager"),
+            ("ABX", "Barrick Gold", "Materials", 43.7, [12, -6, -5, -12], 11, 1.0, 0.6, 5, 0.4, "Gold miner"),
+            ("TCK.B", "Teck Resources", "Materials", 49.0, [-30, -9, 0, -13], 10, 1.2, 1.6, 20, 0.3, "Miner: steelmaking coal, copper, zinc"),
+            ("SU", "Suncor Energy", "Energy", 37.7, [-29, 10, 11, -9], 12, 1.1, 1.4, 20, 0.3, "Integrated oil sands producer"),
+            ("CNQ", "Canadian Natural Resources", "Energy", 40.4, [-24, 24, -13, -18], 16, 0.9, 1.3, 15, 0.4, "Oil sands & conventional oil producer"),
+            ("ENB", "Enbridge", "Energy", 31.3, [3, 10, 5, 9], 22, 3.3, 0.5, 25, 1.5, "Oil & gas pipelines plus gas utility"),
+            ("CNR", "CN Rail", "Industrials", 77.0, [-9, 14, -1, 9], 16, 1.7, 0.8, 25, 0.6, "Transcontinental freight railway"),
+            ("BCE", "BCE Inc.", "Telecom", 37.9, [-2, 7, 2, 5], 13, 5.4, 0.4, 20, 0.9, "Telecom carrier: wireless, internet, media"),
+            ("FTS", "Fortis", "Utilities", 32.4, [-2, 5, -2, 4], 19, 3.6, 0.3, 10, 1.5, "Regulated electric & gas utility"),
+            ("DOL", "Dollarama", "Cons. Discr.", 33.0, [12, 20, 15, 15], 20, 0.0, 0.6, 35, 0.4, "Discount variety retailer"),
+            ("MG", "Magna International", "Cons. Discr.", 52.0, [-33, -2, 40, -16], 8, 1.9, 1.5, 25, 0.1, "Auto parts maker"),
+            ("REI.UN", "RioCan REIT", "Real Estate", 26.0, [-3, 7, 2, 3], 18, 5.3, 0.6, 15, 1.0, "Shopping-centre REIT"),
+        ],
+    },
+    {
+        "id": "oil2016",
+        "reveal_date": "December 31, 2015",
+        "reveal_title": "THE 2016 COMMODITY REBOUND",
+        "reveal_text": "Oil had fallen below US$40 and Canada had just been through a commodity-led recession. Crude bottomed near "
+                       "US$26 in February 2016 and nearly doubled by year-end. Miners such as Teck rose several-fold, banks rallied "
+                       "after the US election, and the TSX gained about 18% - while 2015's safe winners lagged.",
+        "quarters": ["Q1 2016", "Q2 2016", "Q3 2016", "Q4 2016"],
+        "macro": [
+            dict(rate=0.50, y10=1.39, cpi=1.4, oil=37, cad=0.72, unemp=7.1, gdp=2.3, tsx12=-11),
+            dict(rate=0.50, y10=1.23, cpi=1.4, oil=38, cad=0.77, unemp=7.1, gdp=0.8),
+            dict(rate=0.50, y10=1.06, cpi=1.5, oil=48, cad=0.77, unemp=6.8, gdp=2.4),
+            dict(rate=0.50, y10=1.00, cpi=1.1, oil=48, cad=0.76, unemp=7.0, gdp=-1.6),
+            dict(rate=0.50, y10=1.72, cpi=1.2, oil=54, cad=0.74, unemp=6.8, gdp=3.5),
+        ],
+        "news": [
+            ["Oil below US$40 after an 18-month slide",
+             "Canada slipped into a mild recession earlier this year",
+             "US Fed raises rates for the first time in nearly a decade",
+             "Loonie at its weakest in more than a decade",
+             "Energy companies cut thousands of jobs"],
+            ["Oil bottoms near US$26, then rebounds",
+             "Canadian drugmaker's shares collapse on accounting doubts",
+             "Gold posts its best quarter in decades",
+             "Central banks in Europe and Japan push rates below zero"],
+            ["Wildfire forces the evacuation of an oil sands city",
+             "UK votes to leave the European Union",
+             "Oil recovers toward US$50",
+             "Bond yields hit record lows"],
+            ["Ottawa unveils a national carbon-pricing plan",
+             "Metal prices recover on China stimulus",
+             "Steelmaking coal prices triple",
+             "Bank stocks grind higher"],
+            ["OPEC agrees to its first production cut in eight years",
+             "A surprise US election result sparks a 'reflation' rally",
+             "Bond yields jump; bank stocks surge",
+             "Gold slides as the US dollar strengthens"],
+        ],
+        "bench_w": {"Financials": 37, "Energy": 20, "Materials": 10, "Industrials": 9, "Info Tech": 3,
+                    "Telecom": 5, "Utilities": 3, "Cons. Staples": 4, "Cons. Discr.": 6, "Real Estate": 3},
+        "sector_r": {"Energy": [5, 8, 3, 8], "Materials": [25, 15, -5, -5], "Financials": [-1, 3, 5, 12],
+                     "Industrials": [3, -2, 8, 3], "Info Tech": [3, 3, 15, 0], "Utilities": [8, 5, -1, -3],
+                     "Cons. Staples": [2, 4, -3, 2], "Cons. Discr.": [-3, 3, 4, 3], "Telecom": [5, 4, -1, 0],
+                     "Real Estate": [5, 5, 2, -3]},
+        "stocks": [
+            ("SU", "Suncor Energy", "Energy", 35.7, [2, 5, 0, 15], 40, 3.2, 1.2, -10, 0.4, "Integrated oil sands producer"),
+            ("CNQ", "Canadian Natural Resources", "Energy", 30.2, [16, 19, 0, 2], None, 3.1, 1.4, -30, 0.5, "Oil sands & conventional oil producer"),
+            ("ENB", "Enbridge", "Energy", 46.0, [8, 8, 5, -2], 30, 4.6, 0.7, -20, 1.7, "Oil & gas pipelines plus gas utility"),
+            ("TECK.B", "Teck Resources", "Materials", 5.5, [80, 30, 83, 14], None, 1.8, 1.9, -65, 0.6, "Miner: steelmaking coal, copper, zinc"),
+            ("ABX", "Barrick Gold", "Materials", 10.2, [72, 56, -16, -7], None, 1.1, 0.9, -35, 1.0, "Gold miner cutting its debt"),
+            ("RY", "Royal Bank of Canada", "Financials", 74.2, [-3, 3, 5, 15], 11, 4.3, 0.9, 0, None, "Largest Canadian bank"),
+            ("TD", "TD Bank", "Financials", 54.2, [2, -1, 4, 15], 12, 3.9, 0.9, 0, None, "Big-5 bank with large US retail arm"),
+            ("MFC", "Manulife Financial", "Financials", 20.7, [-10, -2, 7, 23], 12, 3.3, 1.3, 5, 0.3, "Life insurer & wealth manager"),
+            ("CNR", "CN Rail", "Industrials", 77.3, [5, -5, 9, 8], 19, 1.9, 0.9, 5, 0.6, "Transcontinental freight railway"),
+            ("CP", "Canadian Pacific", "Industrials", 176.5, [-3, -3, 20, -4], 16, 0.8, 1.2, -20, 1.6, "Railway that just failed to buy a US rival"),
+            ("SHOP", "Shopify", "Info Tech", 35.7, [3, 8, 41, 3], None, 0.0, 1.5, 20, 0.0, "E-commerce software platform; recent IPO"),
+            ("CSU", "Constellation Software", "Info Tech", 577.0, [10, 10, 15, 9], 60, 0.9, 0.6, 25, 0.5, "Serial acquirer of niche software businesses"),
+            ("DOL", "Dollarama", "Cons. Discr.", 80.0, [7, 2, 10, 2], 30, 0.4, 0.6, 35, 1.0, "Discount variety retailer"),
+            ("L", "Loblaw", "Cons. Staples", 65.3, [3, 5, -3, 3], 25, 1.6, 0.4, 15, 1.0, "Grocery & pharmacy retailer"),
+            ("FTS", "Fortis", "Utilities", 37.4, [9, 4, -1, -2], 17, 3.9, 0.3, 5, 1.5, "Regulated utility; agreed to buy a US power-line company"),
+            ("BCE", "BCE Inc.", "Telecom", 53.5, [6, 3, -1, 1], 17, 4.9, 0.4, 5, 1.1, "Telecom carrier: wireless, internet, media"),
+        ],
+    },
+    {
+        "id": "selloff2018",
+        "reveal_date": "December 31, 2017",
+        "reveal_title": "THE 2018 RATE HIKES & Q4 SELL-OFF",
+        "reveal_text": "Rates were rising in Canada and the US, trade tensions flared over tariffs and NAFTA, and Canadian heavy oil "
+                       "sold at record discounts. Cannabis was legalised in October. In the fourth quarter oil fell about 40% and "
+                       "stocks had their worst quarter in years; the TSX lost about 12% for the year, with energy and cyclicals "
+                       "hit hardest and gold, utilities and software holding up best.",
+        "quarters": ["Q1 2018", "Q2 2018", "Q3 2018", "Q4 2018"],
+        "macro": [
+            dict(rate=1.00, y10=2.05, cpi=2.1, oil=60, cad=0.80, unemp=5.7, gdp=1.7, tsx12=6),
+            dict(rate=1.25, y10=2.09, cpi=2.2, oil=65, cad=0.78, unemp=5.8, gdp=1.7),
+            dict(rate=1.25, y10=2.17, cpi=2.2, oil=74, cad=0.76, unemp=6.0, gdp=1.3),
+            dict(rate=1.50, y10=2.43, cpi=2.8, oil=73, cad=0.77, unemp=5.9, gdp=2.9),
+            dict(rate=1.75, y10=1.97, cpi=1.7, oil=45, cad=0.73, unemp=5.6, gdp=2.0),
+        ],
+        "news": [
+            ["Bank of Canada has raised rates twice since the summer",
+             "US passes large corporate tax cuts",
+             "Talks to renegotiate a North American trade deal drag on",
+             "Canadian heavy oil selling at a steep discount",
+             "Cannabis producers' shares soar ahead of legalisation"],
+            ["US imposes tariffs on solar panels and washing machines",
+             "Volatility spikes; a short-volatility fund collapses",
+             "BoC raises rates to 1.25%",
+             "A data-privacy scandal hits social-media stocks"],
+            ["US tariffs Canadian steel & aluminum; Canada retaliates",
+             "Ottawa agrees to buy an oil pipeline expansion",
+             "Oil tops US$70",
+             "US Fed hikes for the second time this year"],
+            ["A new North American trade deal is reached at the wire",
+             "BoC raises rates to 1.50%",
+             "A currency crisis in an emerging market rattles investors",
+             "US 10-year yield heads above 3%"],
+            ["Recreational cannabis becomes legal",
+             "Oil drops 40% in two months; record heavy-oil discount",
+             "Alberta orders oil production cuts",
+             "US Fed hikes again; worst December for stocks in decades"],
+        ],
+        "bench_w": {"Financials": 35, "Energy": 20, "Materials": 11, "Industrials": 9, "Info Tech": 4,
+                    "Telecom": 5, "Utilities": 3, "Cons. Staples": 4, "Cons. Discr.": 6, "Real Estate": 3},
+        "sector_r": {"Energy": [-8, 12, -3, -20], "Materials": [-5, 5, -10, 2], "Financials": [-3, 2, 1, -10],
+                     "Industrials": [-2, 7, 6, -12], "Info Tech": [8, 10, 7, -15], "Utilities": [-6, 3, -2, 0],
+                     "Cons. Staples": [-5, 5, 0, -6], "Cons. Discr.": [-6, 3, -5, -12], "Telecom": [-6, 3, 3, -5],
+                     "Real Estate": [-2, 4, 0, -4]},
+        "stocks": [
+            ("SHOP", "Shopify", "Info Tech", 127.0, [20, 15, 13, -8], None, 0.0, 1.6, 140, 0.0, "E-commerce software platform for merchants"),
+            ("CSU", "Constellation Software", "Info Tech", 762.0, [12, 1, -3, -8], 60, 0.7, 0.6, 40, 0.6, "Serial acquirer of niche software businesses"),
+            ("RY", "Royal Bank of Canada", "Financials", 102.6, [-3, 1, 5, -12], 13, 3.6, 0.8, 15, None, "Largest Canadian bank"),
+            ("TD", "TD Bank", "Financials", 73.6, [-1, 3, 3, -12], 13, 3.5, 0.8, 15, None, "Big-5 bank with large US retail arm"),
+            ("MFC", "Manulife Financial", "Financials", 26.2, [-7, -5, 1, -16], 11, 3.0, 1.3, 25, 0.3, "Life insurer & wealth manager"),
+            ("SU", "Suncor Energy", "Energy", 46.1, [-6, 20, -6, -22], 16, 2.8, 1.1, 15, 0.3, "Integrated oil sands producer"),
+            ("CNQ", "Canadian Natural Resources", "Energy", 44.9, [-10, 21, -11, -24], 18, 2.4, 1.3, 10, 0.5, "Oil sands & conventional oil producer"),
+            ("ENB", "Enbridge", "Energy", 49.2, [-18, 16, -11, 1], 20, 5.5, 0.7, -15, 1.2, "Pipelines; just merged with a US pipeline company"),
+            ("CNR", "CN Rail", "Industrials", 103.7, [-9, 14, 8, -13], 18, 1.6, 0.8, 20, 0.6, "Transcontinental freight railway"),
+            ("CP", "Canadian Pacific", "Industrials", 229.6, [-1, 6, 14, -12], 19, 1.0, 1.0, 15, 1.6, "Freight railway"),
+            ("ABX", "Barrick Gold", "Materials", 18.2, [-12, 6, -15, 29], 15, 0.8, 0.5, -10, 0.6, "Gold miner"),
+            ("NTR", "Nutrien", "Materials", 59.4, [-6, 11, 7, -6], None, 3.5, 0.9, 25, 0.5, "Fertilizer producer & farm retailer formed by a merger"),
+            ("DOL", "Dollarama", "Cons. Discr.", 157.0, [-5, 2, -18, -10], 30, 0.3, 0.6, 40, 1.0, "Discount variety retailer"),
+            ("L", "Loblaw", "Cons. Staples", 68.3, [-7, 0, 5, -9], 18, 1.6, 0.4, 0, 1.0, "Grocery & pharmacy retailer; bread price-fixing probe"),
+            ("BCE", "BCE Inc.", "Telecom", 60.3, [-10, 3, 4, -8], 17, 4.9, 0.4, 5, 1.2, "Telecom carrier: wireless, internet, media"),
+            ("FTS", "Fortis", "Utilities", 46.1, [-10, 3, 2, 5], 18, 3.6, 0.3, 10, 1.4, "Regulated electric & gas utility"),
+        ],
+    },
+    {
+        "id": "rates2023",
+        "reveal_date": "December 31, 2022",
+        "reveal_title": "THE 2023 BANKING SCARE & AI RALLY",
+        "reveal_text": "Inflation was still near 7% and the BoC had raised rates to 4.25%. In March 2023 Silicon Valley Bank failed and "
+                       "Credit Suisse was rescued; the BoC went on to 5% and bond yields hit 16-year highs in October before a "
+                       "year-end rally. AI excitement lifted tech - Shopify more than doubled - while telecoms, utilities and "
+                       "fertilizer stocks lagged.",
+        "quarters": ["Q1 2023", "Q2 2023", "Q3 2023", "Q4 2023"],
+        "macro": [
+            dict(rate=4.25, y10=3.30, cpi=6.8, oil=80, cad=0.74, unemp=5.1, gdp=2.9, tsx12=-9),
+            dict(rate=4.50, y10=2.90, cpi=5.2, oil=75, cad=0.74, unemp=5.0, gdp=0.0),
+            dict(rate=4.75, y10=3.27, cpi=3.4, oil=70, cad=0.76, unemp=5.4, gdp=3.1),
+            dict(rate=5.00, y10=4.03, cpi=4.0, oil=91, cad=0.74, unemp=5.5, gdp=-0.2),
+            dict(rate=5.00, y10=3.11, cpi=3.1, oil=72, cad=0.76, unemp=5.8, gdp=-1.1),
+        ],
+        "news": [
+            ["Inflation still near 7% after a year of rate hikes",
+             "BoC raises rates to 4.25%",
+             "A new AI chatbot reaches a million users in five days",
+             "Canadian home prices well below their peak",
+             "Big tech stocks end a bruising year"],
+            ["BoC raises to 4.50% and announces a pause",
+             "A large US tech-focused bank fails after a deposit run",
+             "A troubled global bank is taken over in an emergency deal",
+             "Chip and software stocks rally on AI excitement"],
+            ["BoC surprises with another hike to 4.75%",
+             "US borrowing-limit standoff resolved at the last minute",
+             "A chipmaker forecasts record AI demand; its stock soars",
+             "Wildfires burn a record area of Canadian forest"],
+            ["BoC raises to 5.00%",
+             "Bond yields climb to 16-year highs",
+             "Oil rises above US$90 on producer cuts",
+             "Telecom and utility stocks slump as rates rise"],
+            ["Inflation eases; markets bet on rate cuts next year",
+             "Bonds and stocks rally sharply in the last two months",
+             "Oil slides back toward US$70",
+             "Office and retail landlords remain under pressure"],
+        ],
+        "bench_w": {"Financials": 31, "Energy": 18, "Industrials": 13, "Materials": 11, "Info Tech": 8,
+                    "Telecom": 4, "Utilities": 4, "Cons. Staples": 4, "Cons. Discr.": 4, "Real Estate": 2},
+        "sector_r": {"Energy": [-3, 2, 12, -7], "Materials": [10, -5, -8, 8], "Financials": [-1, -1, -4, 11],
+                     "Industrials": [5, 4, -4, 8], "Info Tech": [30, 10, -8, 20], "Utilities": [3, -2, -10, 8],
+                     "Cons. Staples": [5, -2, -3, 5], "Cons. Discr.": [8, 2, -6, 5], "Telecom": [5, -3, -10, 3],
+                     "Real Estate": [3, -3, -8, 10]},
+        "stocks": [
+            ("SHOP", "Shopify", "Info Tech", 47.0, [38, 32, -14, 40], None, 0.0, 2.0, -70, 0.1, "E-commerce software platform for merchants"),
+            ("CSU", "Constellation Software", "Info Tech", 2114.0, [27, 8, 3, 9], 90, 0.3, 0.8, -5, 0.6, "Serial acquirer of niche software businesses"),
+            ("RY", "Royal Bank of Canada", "Financials", 127.3, [-4, -5, -3, 19], 12, 4.2, 0.8, -5, None, "Largest Canadian bank; buying a foreign bank's Canadian unit"),
+            ("TD", "TD Bank", "Financials", 87.7, [-6, -6, -1, 12], 11, 4.4, 0.8, -10, None, "Big-5 bank; agreed to buy a US regional bank"),
+            ("MFC", "Manulife Financial", "Financials", 24.2, [8, -3, -4, 21], 9, 5.3, 1.1, -2, 0.3, "Life insurer & wealth manager"),
+            ("SU", "Suncor Energy", "Energy", 42.9, [-2, -6, 18, -8], 7, 4.8, 1.3, 30, 0.4, "Integrated oil sands producer with a new CEO"),
+            ("CNQ", "Canadian Natural Resources", "Energy", 75.2, [1, 2, 17, -5], 8, 4.5, 1.3, 40, 0.3, "Oil sands & conventional oil producer"),
+            ("ENB", "Enbridge", "Energy", 52.9, [3, -5, -8, 3], 18, 6.7, 0.7, 5, 1.3, "Oil & gas pipelines plus gas utility"),
+            ("CNR", "CN Rail", "Industrials", 161.0, [-1, -1, -8, 14], 22, 1.8, 0.8, 4, 0.7, "Transcontinental freight railway"),
+            ("CP", "Canadian Pacific Kansas City", "Industrials", 103.4, [1, 3, -2, -1], 28, 0.7, 0.9, 13, 0.5, "Railway; US/Mexico railway merger approved"),
+            ("ABX", "Barrick Gold", "Materials", 23.3, [6, -8, -11, 20], 20, 2.0, 0.6, -5, 0.2, "Gold & copper miner"),
+            ("NTR", "Nutrien", "Materials", 98.9, [-7, -16, 6, -10], 7, 2.5, 0.9, 5, 0.4, "Fertilizer producer & farm retailer"),
+            ("DOL", "Dollarama", "Cons. Discr.", 79.2, [2, 12, -2, 7], 30, 0.3, 0.6, 25, None, "Discount variety retailer"),
+            ("L", "Loblaw", "Cons. Staples", 119.7, [3, -2, -1, 8], 20, 1.4, 0.3, 16, 1.0, "Grocery & pharmacy retailer"),
+            ("BCE", "BCE Inc.", "Telecom", 59.5, [2, -1, -15, 1], 20, 6.2, 0.4, -10, 1.6, "Telecom carrier: wireless, internet, media"),
+            ("FTS", "Fortis", "Utilities", 54.2, [3, 1, -12, 9], 19, 4.2, 0.3, -12, 1.4, "Regulated electric & gas utility"),
+        ],
+    },
+])
+
+MACRO_EXTRA.update({
+    "euro2011": [dict(gas=4.4, gold=1505, copper=4.20, fed=0.25), dict(gas=3.7, gold=1620, copper=3.12, fed=0.25),
+                 dict(gas=3.0, gold=1565, copper=3.43, fed=0.25), dict(gas=2.1, gold=1670, copper=3.83, fed=0.25),
+                 dict(gas=2.8, gold=1600, copper=3.47, fed=0.25)],
+    "oil2016": [dict(gas=2.28, gold=1060, copper=2.13, fed=0.50), dict(gas=1.96, gold=1235, copper=2.19, fed=0.50),
+                dict(gas=2.92, gold=1320, copper=2.20, fed=0.50), dict(gas=2.90, gold=1315, copper=2.18, fed=0.50),
+                dict(gas=3.72, gold=1150, copper=2.50, fed=0.75)],
+    "selloff2018": [dict(gas=2.95, gold=1300, copper=3.30, fed=1.50), dict(gas=2.73, gold=1325, copper=3.03, fed=1.75),
+                    dict(gas=2.92, gold=1250, copper=2.95, fed=2.00), dict(gas=3.01, gold=1190, copper=2.80, fed=2.25),
+                    dict(gas=2.94, gold=1280, copper=2.63, fed=2.50)],
+    "rates2023": [dict(gas=4.48, gold=1825, copper=3.81, fed=4.50), dict(gas=2.22, gold=1970, copper=4.09, fed=5.00),
+                  dict(gas=2.80, gold=1920, copper=3.75, fed=5.25), dict(gas=2.93, gold=1870, copper=3.75, fed=5.50),
+                  dict(gas=2.51, gold=2065, copper=3.89, fed=5.50)],
+})
+
+EXTRA_STOCKS.update({
+    "euro2011": [
+        ("BNS", "Scotiabank", "Financials", 58.0, -8, 12, 3.6, 0.9, 15, None, "Big-5 bank with a Latin American arm"),
+        ("BMO", "Bank of Montreal", "Financials", 61.0, -5, 11, 4.6, 0.9, 10, None, "Big-5 bank; just bought a US Midwest bank"),
+        ("CM", "CIBC", "Financials", 77.0, -5, 10, 4.6, 0.9, 5, None, "Big-5 bank focused on Canadian consumers"),
+        ("SLF", "Sun Life Financial", "Financials", 29.0, -23, 12, 5.0, 1.4, -5, 0.3, "Life insurer & asset manager"),
+        ("POW", "Power Corporation", "Financials", 27.0, -15, 11, 4.3, 1.0, -5, 0.4, "Holding company: insurance & asset management"),
+        ("IMO", "Imperial Oil", "Energy", 44.0, -3, 13, 1.0, 1.1, 20, 0.1, "Integrated oil company"),
+        ("TRP", "TransCanada", "Energy", 42.0, 4, 20, 4.0, 0.6, 15, 1.4, "Gas pipelines & power; a major new pipeline in review"),
+        ("CVE", "Cenovus Energy", "Energy", 36.0, -6, 18, 2.2, 1.0, 25, 0.5, "Oil sands & refining"),
+        ("CCO", "Cameco", "Energy", 26.0, -15, 25, 1.5, 1.4, -20, 0.3, "Uranium miner; reactors shut after a nuclear accident"),
+        ("K", "Kinross Gold", "Materials", 15.3, -45, 15, 0.7, 0.9, -10, 0.2, "Gold miner"),
+        ("AEM", "Agnico-Eagle Mines", "Materials", 61.0, -45, 30, 1.0, 0.8, -20, 0.2, "Gold miner with a troubled northern mine"),
+        ("SLW", "Silver Wheaton", "Materials", 32.0, -15, 35, 0.4, 1.4, 60, 0.0, "Silver streaming company"),
+        ("FM", "First Quantum Minerals", "Materials", 28.0, -30, 10, 0.5, 1.8, 25, 0.3, "Copper miner"),
+        ("LUN", "Lundin Mining", "Materials", 7.4, -40, 10, 0.0, 1.9, 5, 0.1, "Base-metal miner"),
+        ("CP", "Canadian Pacific", "Industrials", 60.0, 25, 18, 1.9, 1.0, 10, 0.7, "Railway; an activist investor pushes for change"),
+        ("BBD.B", "Bombardier", "Industrials", 7.0, -45, 12, 1.4, 1.4, 30, 2.0, "Business jets, regional planes & trains"),
+        ("SNC", "SNC-Lavalin", "Industrials", 59.0, -35, 20, 1.4, 0.9, 5, 0.1, "Engineering & construction"),
+        ("CAE", "CAE Inc.", "Industrials", 13.0, -20, 17, 1.1, 1.0, 10, 0.5, "Flight simulators & pilot training"),
+        ("OTEX", "Open Text", "Info Tech", 62.0, -20, 18, 0.0, 1.0, 40, 0.3, "Enterprise information-management software"),
+        ("GIB.A", "CGI Group", "Info Tech", 23.8, 0, 16, 0.0, 0.8, 30, 0.4, "IT services & consulting"),
+        ("T", "Telus", "Telecom", 51.0, 18, 15, 4.3, 0.5, 20, 1.0, "Telecom carrier: wireless & internet"),
+        ("RCI.B", "Rogers Communications", "Telecom", 38.0, -4, 13, 3.8, 0.6, 10, 1.6, "Wireless & cable"),
+        ("EMA", "Emera", "Utilities", 31.0, 10, 17, 4.2, 0.3, 10, 1.2, "Electric & gas utilities"),
+        ("MRU", "Metro Inc.", "Cons. Staples", 44.0, 25, 13, 1.9, 0.3, 5, 0.4, "Grocery & pharmacy (Quebec, Ontario)"),
+        ("ATD.B", "Alimentation Couche-Tard", "Cons. Staples", 28.0, 60, 14, 0.9, 0.6, 30, 0.6, "Convenience stores; buying a European fuel retailer"),
+        ("L", "Loblaw", "Cons. Staples", 39.0, -15, 15, 2.2, 0.4, -5, 0.9, "Grocery & pharmacy retailer"),
+        ("CTC.A", "Canadian Tire", "Cons. Discr.", 61.0, 15, 13, 1.8, 0.8, 10, 0.8, "Retailer: auto, hardware, sports + credit cards"),
+        ("GIL", "Gildan Activewear", "Cons. Discr.", 34.0, -20, 13, 0.9, 1.2, 25, 0.1, "T-shirt & sock maker squeezed by cotton prices"),
+        ("CAR.UN", "Canadian Apartment REIT", "Real Estate", 19.5, 25, 20, 5.3, 0.5, 20, 1.0, "Apartment REIT"),
+        ("FCR.UN", "First Capital Realty", "Real Estate", 17.0, 8, 22, 4.9, 0.6, 15, 1.0, "Grocery-anchored urban retail landlord"),
+    ],
+    "oil2016": [
+        ("BNS", "Scotiabank", "Financials", 56.0, 25, 11, 5.0, 1.0, -10, None, "Big-5 bank with a Latin American arm"),
+        ("BMO", "Bank of Montreal", "Financials", 78.0, 21, 11, 4.3, 0.9, -5, None, "Big-5 bank with US Midwest operations"),
+        ("CM", "CIBC", "Financials", 91.0, 15, 10, 5.0, 0.9, -10, None, "Big-5 bank focused on Canadian consumers"),
+        ("NA", "National Bank", "Financials", 40.4, 30, 10, 5.0, 1.1, -10, None, "Quebec-based bank with energy loans"),
+        ("SLF", "Sun Life Financial", "Financials", 43.2, 17, 13, 3.7, 1.2, 5, 0.3, "Life insurer & asset manager"),
+        ("IFC", "Intact Financial", "Financials", 88.6, 3, 18, 2.5, 0.4, 5, 0.3, "Largest Canadian property & casualty insurer"),
+        ("IMO", "Imperial Oil", "Energy", 45.0, 8, 30, 1.3, 1.0, -15, 0.2, "Integrated oil company"),
+        ("TRP", "TransCanada", "Energy", 45.1, 20, 20, 5.0, 0.7, -25, 1.6, "Gas pipelines & power; buying a US pipeline company"),
+        ("CVE", "Cenovus Energy", "Energy", 17.5, 18, None, 3.6, 1.3, -30, 0.4, "Oil sands & refining"),
+        ("ARX", "ARC Resources", "Energy", 18.3, 15, None, 3.3, 1.2, -25, 0.3, "Natural gas & liquids producer"),
+        ("CCO", "Cameco", "Energy", 17.1, -15, 25, 2.3, 1.2, -15, 0.3, "Uranium miner"),
+        ("K", "Kinross Gold", "Materials", 2.5, 70, None, 0.0, 1.0, -40, 0.3, "Gold miner"),
+        ("AEM", "Agnico Eagle Mines", "Materials", 36.4, 55, 50, 1.2, 0.8, -5, 0.2, "Gold miner"),
+        ("SLW", "Silver Wheaton", "Materials", 17.2, 50, 40, 1.4, 1.1, -35, 0.1, "Precious-metals streaming company"),
+        ("FM", "First Quantum Minerals", "Materials", 5.2, 160, None, 0.1, 2.0, -70, 0.8, "Copper miner with a big new mine under construction"),
+        ("LUN", "Lundin Mining", "Materials", 3.8, 95, None, 0.0, 1.9, -30, 0.2, "Base-metal miner"),
+        ("CAE", "CAE Inc.", "Industrials", 15.3, 22, 20, 1.7, 0.9, 15, 0.5, "Flight simulators & pilot training"),
+        ("BBD.B", "Bombardier", "Industrials", 1.34, 60, None, 0.0, 1.8, -50, 3.0, "Planes & trains; Quebec invested in its new jet"),
+        ("SNC", "SNC-Lavalin", "Industrials", 41.2, 40, 20, 2.5, 1.0, -5, 0.3, "Engineering & construction"),
+        ("OTEX", "Open Text", "Info Tech", 66.3, 25, 30, 1.4, 0.8, 10, 0.6, "Enterprise information-management software"),
+        ("GIB.A", "CGI Group", "Info Tech", 55.4, 16, 20, 0.0, 0.7, 25, 0.4, "IT services & consulting"),
+        ("T", "Telus", "Telecom", 38.3, 12, 18, 4.6, 0.5, -5, 1.4, "Telecom carrier: wireless & internet"),
+        ("RCI.B", "Rogers Communications", "Telecom", 47.7, 8, 17, 4.0, 0.6, 0, 2.2, "Wireless & cable"),
+        ("EMA", "Emera", "Utilities", 43.6, 4, 20, 4.3, 0.4, 10, 1.3, "Utilities; buying a Florida utility"),
+        ("H", "Hydro One", "Utilities", 22.0, 8, 18, 3.8, 0.2, 0, 1.3, "Ontario electricity grid; recent IPO"),
+        ("MRU", "Metro Inc.", "Cons. Staples", 38.7, 4, 18, 1.3, 0.3, 30, 0.5, "Grocery & pharmacy (Quebec, Ontario)"),
+        ("ATD.B", "Alimentation Couche-Tard", "Cons. Staples", 60.9, 0, 22, 0.4, 0.6, 35, 0.7, "Convenience stores & fuel stations"),
+        ("MG", "Magna International", "Cons. Discr.", 56.1, 3, 9, 2.2, 1.4, -10, 0.2, "Auto parts maker"),
+        ("CTC.A", "Canadian Tire", "Cons. Discr.", 118.0, 18, 13, 1.9, 0.9, 0, 0.9, "Retailer: auto, hardware, sports + credit cards"),
+        ("QSR", "Restaurant Brands International", "Cons. Discr.", 51.6, 22, 30, 1.0, 0.9, 30, 3.0, "Quick-service restaurant brands"),
+        ("GIL", "Gildan Activewear", "Cons. Discr.", 39.4, -5, 22, 0.9, 1.0, 25, 0.2, "Basic apparel maker"),
+        ("REI.UN", "RioCan REIT", "Real Estate", 23.6, 12, 15, 6.0, 0.6, -10, 1.0, "Shopping-centre REIT"),
+        ("CAR.UN", "Canadian Apartment REIT", "Real Estate", 29.9, 12, 18, 4.1, 0.5, 15, 0.8, "Apartment REIT"),
+    ],
+    "selloff2018": [
+        ("BNS", "Scotiabank", "Financials", 81.1, -15, 12, 3.8, 0.9, 15, None, "Big-5 bank with a Latin American arm"),
+        ("BMO", "Bank of Montreal", "Financials", 100.6, -10, 12, 3.6, 0.9, 10, None, "Big-5 bank with US Midwest operations"),
+        ("CM", "CIBC", "Financials", 122.6, -12, 11, 4.3, 0.9, 10, None, "Big-5 bank; just bought a Chicago bank"),
+        ("NA", "National Bank", "Financials", 62.7, -10, 11, 3.8, 1.0, 25, None, "Quebec-based bank"),
+        ("SLF", "Sun Life Financial", "Financials", 51.9, -12, 13, 3.5, 1.1, 10, 0.3, "Life insurer & asset manager"),
+        ("IFC", "Intact Financial", "Financials", 105.0, 5, 20, 2.5, 0.4, 5, 0.3, "Largest Canadian property & casualty insurer"),
+        ("IMO", "Imperial Oil", "Energy", 39.2, -5, 22, 1.7, 0.9, -15, 0.2, "Integrated oil company"),
+        ("TRP", "TransCanada", "Energy", 61.1, -10, 17, 4.4, 0.7, 0, 1.5, "Gas pipelines; a contested oil pipeline in review"),
+        ("CVE", "Cenovus Energy", "Energy", 11.5, -15, None, 1.7, 1.4, -30, 0.6, "Oil sands & refining"),
+        ("TOU", "Tourmaline Oil", "Energy", 22.7, -25, 15, 0.0, 1.2, -25, 0.2, "Natural gas producer"),
+        ("CCO", "Cameco", "Energy", 11.6, 30, None, 0.7, 1.1, -10, 0.3, "Uranium miner"),
+        ("K", "Kinross Gold", "Materials", 5.4, -18, 20, 0.0, 0.9, 5, 0.3, "Gold miner"),
+        ("AEM", "Agnico Eagle Mines", "Materials", 58.0, 0, 50, 1.0, 0.7, -5, 0.2, "Gold miner"),
+        ("WPM", "Wheaton Precious Metals", "Materials", 27.8, 0, 30, 1.6, 0.8, -5, 0.2, "Precious-metals streaming company"),
+        ("FM", "First Quantum Minerals", "Materials", 17.6, -38, 40, 0.1, 1.9, 60, 0.9, "Copper miner"),
+        ("TECK.B", "Teck Resources", "Materials", 32.9, -10, 8, 0.6, 1.5, 30, 0.3, "Miner: steelmaking coal, copper, zinc"),
+        ("WCN", "Waste Connections", "Industrials", 89.2, 16, 40, 0.8, 0.6, 30, 0.6, "Solid waste collection & landfills"),
+        ("CAE", "CAE Inc.", "Industrials", 23.3, 6, 25, 1.4, 0.8, 15, 0.5, "Flight simulators & pilot training"),
+        ("BBD.B", "Bombardier", "Industrials", 3.04, -32, None, 0.0, 1.8, 90, 4.0, "Planes & trains; sold control of a jet program"),
+        ("SNC", "SNC-Lavalin", "Industrials", 57.1, -37, 20, 2.0, 1.0, 5, 0.5, "Engineering & construction; facing a bribery trial"),
+        ("OTEX", "Open Text", "Info Tech", 44.8, -1, 40, 1.5, 0.8, 5, 0.6, "Enterprise information-management software"),
+        ("GIB.A", "CGI Group", "Info Tech", 68.3, 22, 22, 0.0, 0.7, 10, 0.3, "IT services & consulting"),
+        ("T", "Telus", "Telecom", 47.6, 0, 20, 4.4, 0.5, 5, 1.4, "Telecom carrier: wireless & internet"),
+        ("RCI.B", "Rogers Communications", "Telecom", 64.0, 9, 19, 3.0, 0.6, 15, 1.9, "Wireless & cable"),
+        ("EMA", "Emera", "Utilities", 46.9, -7, 17, 4.8, 0.4, -5, 1.6, "Utilities with a large Florida utility"),
+        ("H", "Hydro One", "Utilities", 22.4, -10, 18, 4.0, 0.2, -5, 1.4, "Ontario electricity grid; a US takeover was blocked"),
+        ("AQN", "Algonquin Power", "Utilities", 13.2, 4, 20, 4.3, 0.4, 10, 1.1, "Utilities & renewable power"),
+        ("MRU", "Metro Inc.", "Cons. Staples", 40.2, 18, 19, 1.7, 0.3, -5, 0.6, "Grocery & pharmacy; just bought a pharmacy chain"),
+        ("ATD.B", "Alimentation Couche-Tard", "Cons. Staples", 65.5, 5, 18, 0.6, 0.6, -10, 0.8, "Convenience stores & fuel stations"),
+        ("MG", "Magna International", "Cons. Discr.", 71.2, -13, 9, 2.0, 1.4, 25, 0.3, "Auto parts maker"),
+        ("CTC.A", "Canadian Tire", "Cons. Discr.", 163.8, -12, 14, 2.1, 0.9, 20, 1.0, "Retailer: auto, hardware, sports + credit cards"),
+        ("QSR", "Restaurant Brands International", "Cons. Discr.", 77.2, 3, 22, 2.7, 0.8, 30, 3.0, "Quick-service restaurant brands"),
+        ("GIL", "Gildan Activewear", "Cons. Discr.", 40.6, 5, 20, 1.2, 0.9, 10, 0.3, "Basic apparel maker"),
+        ("REI.UN", "RioCan REIT", "Real Estate", 24.4, -3, 15, 5.9, 0.6, -5, 1.0, "Shopping-centre REIT"),
+        ("CAR.UN", "Canadian Apartment REIT", "Real Estate", 37.3, 27, 18, 3.4, 0.5, 30, 0.7, "Apartment REIT"),
+        ("GRT.UN", "Granite REIT", "Real Estate", 49.3, 15, 15, 5.3, 0.6, 20, 0.5, "Industrial & warehouse REIT"),
+    ],
+    "rates2023": [
+        ("BNS", "Scotiabank", "Financials", 66.3, -2, 9, 6.2, 0.9, -20, None, "Big-5 bank with a Latin American arm"),
+        ("BMO", "Bank of Montreal", "Financials", 122.7, 6, 10, 4.5, 0.9, -15, None, "Big-5 bank; just bought a US bank"),
+        ("CM", "CIBC", "Financials", 53.6, 8, 9, 6.2, 0.9, -25, None, "Big-5 bank focused on Canadian consumers"),
+        ("NA", "National Bank", "Financials", 91.3, 10, 10, 4.3, 0.9, -5, None, "Quebec-based bank"),
+        ("SLF", "Sun Life Financial", "Financials", 62.9, 8, 13, 4.5, 0.9, -10, 0.3, "Life insurer & asset manager"),
+        ("IFC", "Intact Financial", "Financials", 195.0, 3, 25, 2.1, 0.4, 15, 0.3, "Largest Canadian property & casualty insurer"),
+        ("IMO", "Imperial Oil", "Energy", 66.0, 15, 9, 2.7, 1.2, 45, 0.2, "Integrated oil company"),
+        ("TRP", "TC Energy", "Energy", 54.0, -5, 18, 6.7, 0.7, -25, 1.8, "Gas pipelines; costly pipeline overruns"),
+        ("CVE", "Cenovus Energy", "Energy", 26.3, -14, 8, 1.6, 1.4, 25, 0.4, "Oil sands & refining"),
+        ("TOU", "Tourmaline Oil", "Energy", 68.4, -12, 5, 1.5, 1.1, 70, 0.1, "Natural gas producer"),
+        ("ARX", "ARC Resources", "Energy", 18.3, 9, 7, 3.3, 1.2, 25, 0.2, "Natural gas & liquids producer"),
+        ("CCO", "Cameco", "Energy", 30.7, 85, None, 0.3, 1.1, -5, 0.3, "Uranium miner; nuclear power back in favour"),
+        ("K", "Kinross Gold", "Materials", 5.5, 45, 20, 3.0, 0.8, -25, 0.3, "Gold miner"),
+        ("AEM", "Agnico Eagle Mines", "Materials", 70.4, 4, 25, 3.1, 0.6, -15, 0.1, "Gold miner"),
+        ("WPM", "Wheaton Precious Metals", "Materials", 52.9, 24, 30, 1.6, 0.6, -10, 0.0, "Precious-metals streaming company"),
+        ("FM", "First Quantum Minerals", "Materials", 28.3, -54, 10, 0.1, 1.7, -10, 0.6, "Copper miner; its big Panama mine faces protests"),
+        ("TECK.B", "Teck Resources", "Materials", 51.2, 9, 7, 1.0, 1.4, 20, 0.3, "Miner: coal, copper, zinc; rejected a takeover bid"),
+        ("WCN", "Waste Connections", "Industrials", 179.4, 10, 45, 0.8, 0.6, 5, 0.7, "Solid waste collection & landfills"),
+        ("TFII", "TFI International", "Industrials", 135.7, 33, 14, 1.4, 1.2, -15, 0.7, "Trucking & logistics consolidator"),
+        ("CAE", "CAE Inc.", "Industrials", 26.2, -11, 30, 0.0, 1.2, -20, 0.7, "Flight simulators & pilot training"),
+        ("SNC", "SNC-Lavalin", "Industrials", 23.8, 95, 30, 0.3, 1.0, 5, 0.6, "Engineering services; selling non-core businesses"),
+        ("OTEX", "Open Text", "Info Tech", 40.1, 39, 20, 3.0, 0.9, -25, 1.4, "Enterprise software; just bought a large rival"),
+        ("GIB.A", "CGI Inc.", "Info Tech", 116.7, 21, 20, 0.0, 0.7, 5, 0.3, "IT services & consulting"),
+        ("DSG", "Descartes Systems", "Info Tech", 94.4, 18, 60, 0.0, 0.9, -15, 0.0, "Logistics & supply-chain software"),
+        ("T", "Telus", "Telecom", 26.1, -9, 25, 5.4, 0.5, -15, 1.6, "Telecom carrier: wireless, internet, health tech"),
+        ("RCI.B", "Rogers Communications", "Telecom", 63.4, -2, 17, 3.2, 0.6, 5, 2.5, "Wireless & cable; closing a large cable takeover"),
+        ("H", "Hydro One", "Utilities", 36.3, 9, 22, 3.1, 0.2, 10, 1.4, "Ontario electricity grid"),
+        ("AQN", "Algonquin Power", "Utilities", 8.8, -5, None, 8.0, 0.6, -50, 1.5, "Utilities & renewables; dividend cut"),
+        ("EMA", "Emera", "Utilities", 51.8, -13, 18, 5.3, 0.4, -10, 1.5, "Utilities with a large Florida utility"),
+        ("MRU", "Metro Inc.", "Cons. Staples", 74.9, -8, 19, 1.6, 0.3, 10, 0.6, "Grocery & pharmacy (Quebec, Ontario)"),
+        ("ATD.B", "Alimentation Couche-Tard", "Cons. Staples", 59.5, 30, 15, 0.8, 0.6, 15, 0.8, "Convenience stores & fuel stations"),
+        ("MG", "Magna International", "Cons. Discr.", 76.0, 3, 15, 3.2, 1.3, -10, 0.4, "Auto parts maker"),
+        ("CTC.A", "Canadian Tire", "Cons. Discr.", 141.5, -1, 11, 4.9, 1.0, -20, 1.2, "Retailer: auto, hardware, sports + credit cards"),
+        ("QSR", "Restaurant Brands International", "Cons. Discr.", 87.5, 18, 22, 3.3, 0.8, 15, 3.0, "Quick-service restaurant brands"),
+        ("ATZ", "Aritzia", "Cons. Discr.", 48.2, -43, 25, 0.0, 1.4, 0, 0.6, "Women's fashion retailer"),
+        ("GIL", "Gildan Activewear", "Cons. Discr.", 37.1, 18, 12, 2.2, 1.0, -5, 0.3, "Basic apparel maker"),
+        ("REI.UN", "RioCan REIT", "Real Estate", 21.1, 4, 14, 5.1, 0.9, -10, 1.0, "Shopping-centre REIT"),
+        ("CAR.UN", "Canadian Apartment REIT", "Real Estate", 42.7, 12, 20, 3.4, 0.6, -15, 0.8, "Apartment REIT"),
+        ("GRT.UN", "Granite REIT", "Real Estate", 69.4, 8, 15, 4.6, 0.7, -25, 0.5, "Industrial & warehouse REIT"),
+        ("AP.UN", "Allied Properties REIT", "Real Estate", 25.5, -21, 14, 7.0, 0.9, -35, 0.7, "Urban office REIT"),
+    ],
+})
+
+FUND.update({
+    "euro2011": {"RIM": (14.5, 1.3, 33, 25, 30, 25), "CSU": (1.5, 6.0, 30, 20, 35, 25), "RY": (79, 2.3, 8, None, 18, 7),
+                 "TD": (73, 1.9, 9, None, 15, 10), "MFC": (30, 1.2, -2, None, 4, 7), "ABX": (44, 2.1, 30, 55, 18, 20),
+                 "TCK.B": (29, 1.6, 25, 45, 18, 8), "SU": (59, 1.6, 30, 30, 14, 3), "CNQ": (44, 2.2, 18, 50, 14, 6),
+                 "ENB": (23, 3.0, 20, 15, 13, 10), "CNR": (34, 3.4, 5, 47, 22, 2), "BCE": (29, 2.2, 3, 40, 14, 5),
+                 "FTS": (5.7, 1.6, 4, 30, 9, 3), "DOL": (2.4, 3.6, 13, 18, 30, 5), "MG": (12, 1.3, 25, 8, 15, 12),
+                 "REI.UN": (6.4, 1.2, 8, 60, 8, 12)},
+    "oil2016": {"SU": (52, 1.2, -25, 25, 3, 0), "CNQ": (33, 1.2, -30, 45, 4, 2), "ENB": (39, 2.4, 7, 14, 8, 15),
+                "TECK.B": (3.1, 0.2, -5, 25, 2, -2), "ABX": (12, 1.4, -21, 40, -5, -15), "RY": (110, 2.0, 7, None, 18, 9),
+                "TD": (100, 1.7, 7, None, 15, 12), "MFC": (41, 1.2, 15, None, 9, 15), "CNR": (61, 4.2, 5, 50, 26, 8),
+                "CP": (27, 4.5, 2, 45, 30, 5), "SHOP": (2.9, 9.0, 95, -5, -10, 280), "CSU": (12.2, 15.0, 18, 22, 40, 20),
+                "DOL": (10.3, 30.0, 14, 21, 90, 8), "L": (27, 2.4, 3, 9, 9, 0), "FTS": (10.6, 1.0, 22, 35, 7, 10),
+                "BCE": (47, 3.0, 1, 40, 17, 2)},
+    "selloff2018": {"SHOP": (13.5, 8.0, 73, -3, -5, 200), "CSU": (16.2, 20.0, 20, 22, 40, 15), "RY": (149, 2.3, 7, None, 18, 6),
+                    "TD": (136, 1.9, 7, None, 16, 2), "MFC": (52, 1.3, 15, None, 8, 3), "SU": (76, 1.6, 16, 30, 8, 3),
+                    "CNQ": (55, 1.6, 40, 50, 8, 15), "ENB": (84, 1.4, 26, 25, 6, 95), "CNR": (77, 4.8, 6, 50, 27, 3),
+                    "CP": (33, 5.8, 1, 50, 35, 0), "ABX": (21, 1.6, -3, 50, 9, -2), "NTR": (36, 1.3, 2, 18, 5, 70),
+                    "DOL": (17.4, 38.0, 10, 24, 120, 7), "L": (27, 2.3, 1, 10, 10, -3), "BCE": (54, 3.2, 3, 41, 17, 4),
+                    "FTS": (19.6, 1.3, 26, 40, 8, 4)},
+    "rates2023": {"SHOP": (60, 7.0, 21, -5, -10, -5), "CSU": (45, 25.0, 31, 24, 40, 25), "RY": (177, 1.8, 3, None, 18, 10),
+                  "TD": (161, 1.5, 7, None, 17, 8), "MFC": (45, 1.0, -5, None, 10, -5), "SU": (57, 1.6, 50, 40, 25, 3),
+                  "CNQ": (83, 2.5, 30, 55, 30, 3), "ENB": (107, 1.7, 17, 25, 8, 1), "CNR": (109, 5.2, 21, 50, 30, 3),
+                  "CP": (96, 2.2, 9, 50, 10, 3), "ABX": (41, 1.4, -8, 45, 6, -1), "NTR": (53, 1.6, 36, 32, 25, 5),
+                  "DOL": (23, None, 13, 32, None, 6), "L": (38, 3.4, 5, 12, 15, 2), "BCE": (54, 2.8, 3, 42, 14, 2),
+                  "FTS": (26, 1.3, 9, 45, 8, 6)},
+})
+
+SECTOR_REVG.update({
+    "euro2011": {"Energy": 20, "Materials": 25, "Financials": 6, "Industrials": 8, "Info Tech": 10, "Utilities": 4,
+                 "Cons. Staples": 4, "Cons. Discr.": 8, "Telecom": 3, "Real Estate": 6},
+    "oil2016": {"Energy": -30, "Materials": -15, "Financials": 6, "Industrials": 3, "Info Tech": 15, "Utilities": 5,
+                "Cons. Staples": 4, "Cons. Discr.": 6, "Telecom": 2, "Real Estate": 3},
+    "selloff2018": {"Energy": 20, "Materials": 8, "Financials": 6, "Industrials": 8, "Info Tech": 15, "Utilities": 6,
+                    "Cons. Staples": 3, "Cons. Discr.": 6, "Telecom": 3, "Real Estate": 4},
+    "rates2023": {"Energy": 40, "Materials": 15, "Financials": 5, "Industrials": 15, "Info Tech": 15, "Utilities": 8,
+                  "Cons. Staples": 6, "Cons. Discr.": 8, "Telecom": 3, "Real Estate": 4},
+})
+
+SCN_T0.update({"euro2011": "2011-06-30", "oil2016": "2015-12-31", "selloff2018": "2017-12-31", "rates2023": "2022-12-31"})
+YF_OVERRIDE.update({"SLW": "WPM.TO"})
 
 
 def apply_fundamentals(scn):
@@ -3021,8 +3614,11 @@ def analyse(pf, scn, decisions=None, sectors=None):
     def carino(rp, rb):
         return (math.log(1 + rp) - math.log(1 + rb)) / (rp - rb) if abs(rp - rb) > 1e-9 else 1 / (1 + rp)
     k_tot = carino(out["p_ret"], out["b_ret"])
-    alloc_tot = sel_tot = 0.0
+    alloc_tot = sel_tot = selp_tot = int_tot = 0.0
     sect_contrib = {s: [0.0, 0.0] for s in SECTORS}
+    sect3 = {s: [0.0, 0.0, 0.0] for s in SECTORS}          # allocation, pure selection, interaction (Carino-linked)
+    wp_avg = {s: 0.0 for s in SECTORS}
+    rp_link = {s: [1.0, False] for s in SECTORS}            # your stocks' compounded return in each sector, when held
     for q in range(4):
         link = carino(pr[q], br[q]) / k_tot
         holdings, cash = pf.snaps[q]
@@ -3035,14 +3631,29 @@ def analyse(pf, scn, decisions=None, sectors=None):
             rp_num[st.sector] += v / V * st.rets[q]
         for s in SECTORS:
             rb = scn.sector_r[s][q]
-            a = (wp[s] - scn.bench_w[s]) * (rb - br[q]) * link
+            wb_ = scn.bench_w[s]
+            a = (wp[s] - wb_) * (rb - br[q]) * link
             sel = ((rp_num[s] - wp[s] * rb) if wp[s] > 0 else 0.0) * link
+            rps = rp_num[s] / wp[s] if wp[s] > 0 else rb
+            selp = wb_ * (rps - rb) * link
+            inter = (wp[s] - wb_) * (rps - rb) * link
             sect_contrib[s][0] += a
             sect_contrib[s][1] += sel
+            sect3[s][0] += a
+            sect3[s][1] += selp
+            sect3[s][2] += inter
+            wp_avg[s] += wp[s] / 4
+            if wp[s] > 0:
+                rp_link[s][0] *= 1 + rps
+                rp_link[s][1] = True
             alloc_tot += a
             sel_tot += sel
+            selp_tot += selp
+            int_tot += inter
         alloc_tot += (cash / V) * (rf[q] - br[q]) * link
     out["alloc"], out["sel"] = alloc_tot, sel_tot
+    out["sel_pure"], out["inter"], out["sect3"], out["wp_avg"] = selp_tot, int_tot, sect3, wp_avg
+    out["sect_rp"] = {s: (rp_link[s][0] - 1 if rp_link[s][1] else None) for s in SECTORS}
     out["active"] = out["p_ret"] - out["b_ret"]
     out["other"] = out["active"] - alloc_tot - sel_tot
     out["sect_contrib"] = sect_contrib
@@ -3456,8 +4067,8 @@ GAMES = [
     ("CAREER QUEST", "Skill: finding your path", "Discover finance careers beyond investment banking that fit your interests and lifestyle.", "cq"),
     ("INTERVIEW PREP", "Skill: technical interviews", "Timed interview questions: accounting, DCF, deals, markets and behavioural answers.", "iv"),
     ("STOCK DETECTIVE", "Skill: stock selection & factors", "Pick 3 anonymous stocks from their metrics, then race value, momentum, quality and low-vol screens.", "sd"),
-    ("FACTOR LAB", "Skill: factor investing", "Learn size, value, profitability, investment, momentum and low-vol - then backtest a factor strategy across four market regimes.", "fl"),
-    ("PORTFOLIO ARCHITECT", "Skill: portfolio construction", "Build $1M under a 7.5% cap and race equal-weight, min-variance and max-Sharpe - then a sector shock hits.", "pa"),
+    ("FACTOR LAB", "Skill: factor investing", "Learn size, value, profitability, investment, momentum and low-vol - then backtest a factor strategy across eight market regimes.", "fl"),
+    ("PORTFOLIO ARCHITECT", "Skill: portfolio construction", "Build $1M from macro data and company numbers, see what happened, then a Brinson attribution of your result.", "pa"),
     ("RISK MANAGER", "Skill: fixing portfolio risk", "Diagnose an inherited portfolio, then trim and redeploy to survive rate, oil and market shocks.", "rm"),
     ("IPS CHALLENGE", "Skill: TCF compliance", "Quick-fire cases from the real TCF IPS: exclusions, GHH scores, position and sector limits, votes and risk limits.", "ip"),
     ("RISK DESK", "Skill: risk, IPS & performance", "Run the real TCF book for a week: vet pitches, stress-test, VaR, attribution and IC calls.", "rd"),
@@ -4769,39 +5380,7 @@ class ResultsBase(State):
         s.blit(sprite(self.g.avatar, 6), (fr3.right - 150, fr3.y + 22 - int(abs(math.sin(self.t * 6)) * (14 if act >= 0 else 0))))
 
     def p_attr(self, s):
-        a = self.a
-        fr = frame(s, (24, 100, 460, 300), color=BLUE, title="WHERE DID THE ACTIVE RETURN COME FROM?")
-        items = [("ACTIVE RETURN", a["active"]), ("SECTOR ALLOCATION", a["alloc"]), ("STOCK SELECTION", a["sel"]), ("TRADING COSTS & OTHER", a["other"])]
-        mx = max(0.02, max(abs(v) for _, v in items))
-        cx = fr.x + 300
-        for i, (lbl, v) in enumerate(items):
-            y = fr.y + 34 + i * 62
-            text(s, lbl, fr.x + 16, y, 12, CYAN, shadow=False)
-            text(s, fmt_pct(v, 2), fr.x + 16, y + 18, 18, GREEN if v >= 0 else RED)
-            wpx = int(130 * abs(v) / mx)
-            rr = pygame.Rect(cx, y + 6, wpx, 26) if v >= 0 else pygame.Rect(cx - wpx, y + 6, wpx, 26)
-            pygame.draw.rect(s, GREEN if v >= 0 else RED, rr)
-            pygame.draw.rect(s, OUTLINE, rr, 2)
-            pygame.draw.line(s, GREY, (cx, y), (cx, y + 38), 2)
-        fr2 = frame(s, (500, 100, 500, 300), color=BLUE, title="BY SECTOR (allocation / selection)")
-        sc = a["sect_contrib"]
-        for i, sec in enumerate(sorted(SECTORS, key=lambda k: -abs(sc[k][0] + sc[k][1]))):
-            y = fr2.y + 20 + i * 27
-            al, se = sc[sec]
-            text(s, sec, fr2.x + 14, y, 12, SECTOR_COLOR[sec], shadow=False)
-            text(s, fmt_pct(al, 2), fr2.x + 250, y, 12, GREEN if al >= 0 else RED, "right", False)
-            text(s, fmt_pct(se, 2), fr2.x + 340, y, 12, GREEN if se >= 0 else RED, "right", False)
-            tot = al + se
-            wpx = int(min(60, 60 * abs(tot) / mx))
-            bx = fr2.x + 420
-            pygame.draw.rect(s, GREEN if tot >= 0 else RED, (bx, y + 2, wpx, 10) if tot >= 0 else (bx - wpx, y + 2, wpx, 10))
-            pygame.draw.line(s, GREY, (bx, y), (bx, y + 14), 1)
-        fr3 = frame(s, (24, 418, 976, 214), color=DGREY, fill=BLACK, title="HOW TO READ THIS")
-        text_wrap(s, "SECTOR ALLOCATION = did you overweight sectors that beat the TSX (and underweight losers)? "
-                     "Formula: sum of (your sector weight - TSX weight) x (sector return - TSX return). Cash counts here too.\n"
-                     "STOCK SELECTION = within each sector, did your stocks beat that sector? Formula: your weight x (your stocks' return - sector return).\n"
-                     "TRADING COSTS & OTHER = fees on every trade. Quarterly effects are linked (Carino method) so they add up to the full-year gap.",
-                  fr3.x + 16, fr3.y + 16, fr3.w - 32, 14, WHITE, line_h=19)
+        draw_brinson(s, self.attr)
 
     def end_buttons(self, s, y, key):
         b1 = (W // 2 - 160, y, 320, 44)
@@ -4813,6 +5392,47 @@ class ResultsBase(State):
         self.g.goto(AnalysisState(self.g, key, self.GAME, st, fi, ac))
 
 
+def draw_brinson(s, b, top=100):
+    """Brinson attribution panels: the three effects, then sector by sector, then how to read it."""
+    fr = frame(s, (24, top, 400, 314), color=BLUE, title="WHERE DID THE ACTIVE RETURN COME FROM?")
+    items = [("ACTIVE RETURN vs S&P/TSX", b["active"]), ("SECTOR ALLOCATION", b["alloc"]), ("STOCK SELECTION", b["sel"]),
+             ("INTERACTION", b["inter"]), ("CASH, COSTS & OTHER", b["other"])]
+    mx = max(0.02, max(abs(v) for _, v in items))
+    cx = fr.x + 290
+    for i, (lbl, v) in enumerate(items):
+        y = fr.y + 24 + i * 56
+        text(s, lbl, fr.x + 14, y, 12, CYAN if i else YELLOW, shadow=False)
+        text(s, "{:+.2f} pts".format(100 * v), fr.x + 14, y + 18, 17, GREEN if v >= 0 else RED, shadow=False)
+        wpx = int(95 * abs(v) / mx)
+        rr = pygame.Rect(cx, y + 8, wpx, 22) if v >= 0 else pygame.Rect(cx - wpx, y + 8, wpx, 22)
+        pygame.draw.rect(s, GREEN if v >= 0 else RED, rr)
+        pygame.draw.line(s, GREY, (cx, y + 2), (cx, y + 36), 2)
+    fr2 = frame(s, (436, top, 564, 314), color=BLUE, title="BY SECTOR  (percentage points)")
+    hx = [(fr2.x + 14, "SECTOR", "left"), (fr2.x + 196, "YOU / TSX WT", "right"), (fr2.x + 268, "ALLOC.", "right"),
+          (fr2.x + 336, "SELECT.", "right"), (fr2.x + 404, "INTER.", "right"), (fr2.x + 470, "TOTAL", "right")]
+    for x, h, al in hx:
+        text(s, h, x, fr2.y + 14, 10, CYAN, al, False)
+    rows = sorted(b["rows"], key=lambda r: -abs(r[5] + r[6] + r[7]))
+    mt = max(0.005, max(abs(r[5] + r[6] + r[7]) for r in rows))
+    for i, (sec, wp, wb, rps, rbs, al, se, it) in enumerate(rows):
+        y = fr2.y + 34 + i * 27
+        tot = al + se + it
+        text(s, fit(sec, 12, 120), fr2.x + 14, y, 12, SECTOR_COLOR.get(sec, WHITE), shadow=False)
+        text(s, "{:.0f}% / {:.0f}%".format(100 * wp, 100 * wb), fr2.x + 196, y, 12, WHITE if abs(wp - wb) > 0.02 else GREY, "right", False)
+        for x, v in ((268, al), (336, se), (404, it), (470, tot)):
+            text(s, "{:+.2f}".format(100 * v), fr2.x + x, y, 12, (GREEN if v > 0.00005 else (RED if v < -0.00005 else GREY)), "right", False)
+        wpx = int(min(70, 70 * abs(tot) / mt))
+        bx = fr2.x + 482
+        pygame.draw.rect(s, GREEN if tot >= 0 else RED, (bx, y + 3, wpx, 10))
+    fr3 = frame(s, (24, top + 326, 976, 638 - (top + 326)), color=DGREY, fill=BLACK, title="HOW TO READ IT  -  " + b["model"].upper())
+    best = max(rows, key=lambda r: r[5] + r[6] + r[7])
+    worst = min(rows, key=lambda r: r[5] + r[6] + r[7])
+    lead = max((("sector allocation", b["alloc"]), ("stock selection", b["sel"]), ("interaction", b["inter"])), key=lambda kv: abs(kv[1]))
+    summary = ("Biggest effect: {} ({:+.2f} pts). Best sector: {} ({:+.2f} pts); worst: {} ({:+.2f} pts). ".format(
+        lead[0], 100 * lead[1], best[0], 100 * (best[5] + best[6] + best[7]), worst[0], 100 * (worst[5] + worst[6] + worst[7])))
+    text_wrap(s, summary + BRINSON_HELP, fr3.x + 16, fr3.y + 16, fr3.w - 32, 12, WHITE, line_h=17)
+
+
 class TMResults(ResultsBase):
     track = TM_TRACK
     GAME = "TIME MACHINE"
@@ -4822,14 +5442,15 @@ class TMResults(ResultsBase):
         self.a = analyse(g.pf, g.scn, None, g.sectors)
         hit = len(self.a["sector_hits"]) / max(1, len(g.sectors))
         self.score = 0.6 * self.a["perf_score"] + 0.4 * hit * 100
+        self.attr = brinson_from_analysis(self.a, g.scn)
         g.record("tm", self.score, scenario=g.scn.raw["id"], ret=self.a["p_ret"], tsx=self.a["b_ret"], env_ok=getattr(g, "tm_env_ok", None),
-                 sectors=list(g.sectors), picks=list(g.picks))
+                 sectors=list(g.sectors), picks=list(g.picks), attr=attr_record(self.attr))
         a = self.a
         lines = ["TIME MACHINE REPORT - {}".format(g.name), "Scenario: {} ({})".format(g.scn.raw["reveal_title"], g.scn.raw["reveal_date"]),
                  "Sector calls: " + ", ".join(g.sectors), "Picks (equal weight, buy & hold): " +
                  ", ".join("{} {:+.0f}%".format(g.scn.by_code[c].name, (g.scn.by_code[c].path[4] / g.scn.by_code[c].path[0] - 1) * 100) for c in g.picks),
                  "Return {:+.1f}% vs TSX {:+.1f}%  |  Allocation {:+.2f}%  Selection {:+.2f}%".format(a["p_ret"] * 100, a["b_ret"] * 100, a["alloc"] * 100, a["sel"] * 100),
-                 "Score {:.0f}/100".format(self.score)]
+                 "Score {:.0f}/100".format(self.score)] + attr_lines(self.attr)
         g.save_report("timemachine", lines)
 
     def p_sectors(self, s):
@@ -4878,7 +5499,9 @@ class PMResults(ResultsBase):
         self.passive = pm_passive(g)
         self.disc = max(0, 100 - 12 * len(self.a["mistakes"]))
         self.score = 0.5 * self.a["perf_score"] + 0.5 * self.disc
+        self.attr = brinson_from_analysis(self.a, g.scn)
         g.record("pm", self.score, scenario=g.scn.raw["id"], ret=self.a["p_ret"], tsx=self.a["b_ret"], mistakes=len(self.a["mistakes"]),
+                 attr=attr_record(self.attr),
                  buyhold=round(self.passive["BUY & HOLD"]["ret"], 4), ew_rebal=round(self.passive["EQUAL WT (REBAL.)"]["ret"], 4),
                  beat=self.passive["YOU"]["ret"] > self.passive["BUY & HOLD"]["ret"], trades=self.passive["YOU"]["trades"])
         a = self.a
@@ -4889,7 +5512,7 @@ class PMResults(ResultsBase):
             a["p_ret"] * 100, a["b_ret"] * 100, a["p_vol"] * 100, a["p_sharpe"], a["p_mdd"] * 100),
             "Allocation {:+.2f}%  Selection {:+.2f}%  Costs {:+.2f}%".format(a["alloc"] * 100, a["sel"] * 100, a["other"] * 100), "Coach:"]
         lines += ["  [{}] {}".format(k, m) for k, m in a["mistakes"]] + ["  [GOOD] " + p for p in a["praise"]]
-        lines += ["  [IPS] " + b for b in g.soft_breaches] + ["Score {:.0f}/100".format(self.score)]
+        lines += ["  [IPS] " + b for b in g.soft_breaches] + ["Score {:.0f}/100".format(self.score)] + attr_lines(self.attr)
         self.path = g.save_report("portfolio", lines)
 
     def p_coach(self, s):
@@ -5904,7 +6527,12 @@ GAME_TITLES = {"tm": "TIME MACHINE", "qz": "TERM QUIZ", "tl": "THESIS LAB", "pm"
                "ip": "IPS CHALLENGE"}
 
 
-SCENARIO_NAMES = {r["id"]: "{} ({})".format(r["reveal_title"].title(), r["reveal_date"]) for r in RAW_SCENARIOS}
+def nice_title(t):
+    keep = {"US", "AI", "TSX", "Q4", "COVID-19", "BOC", "S&P/TSX", "2008-09", "2014-15"}
+    return " ".join(w if w.upper() in keep else w.capitalize() for w in t.split())
+
+
+SCENARIO_NAMES = {r["id"]: "{} ({})".format(nice_title(r["reveal_title"]), r["reveal_date"]) for r in RAW_SCENARIOS}
 TRACK_OF = {}
 for _name, _desc, _keys, _col in [("STOCK SELECTION", "", ["sd", "fl", "tl", "mx", "rf", "qz"], 0),
                                   ("PORTFOLIO MANAGEMENT", "", ["tm", "pa", "pm"], 0), ("RISK", "", ["rd", "rm", "ip"], 0),
@@ -5928,6 +6556,62 @@ REPORT_DETAIL = {   # which saved fields to show in the player report, and how
 
 def _html(x):
     return str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def attribution_html(g):
+    """Brinson attribution of the latest Time Machine, Portfolio Manager and Portfolio Architect games."""
+    pct = lambda v: "" if v is None else "{:+.2f}".format(100 * v)
+    cls = lambda v: "pos" if (v or 0) > 0.00005 else ("neg" if (v or 0) < -0.00005 else "")
+    blocks = []
+    for key in ("tm", "pm", "pa"):
+        h = [e for e in g.history.get(key, []) if e.get("attr")]
+        if not h:
+            continue
+        e = h[-1]
+        a = e["attr"]
+        rows = sorted(a["rows"], key=lambda r: -abs((r[5] or 0) + (r[6] or 0) + (r[7] or 0)))
+        mx = max(0.001, max(abs((r[5] or 0) + (r[6] or 0) + (r[7] or 0)) for r in rows))
+        trs = []
+        for sec, wp, wb, rps, rbs, al, se, it in rows:
+            tot = (al or 0) + (se or 0) + (it or 0)
+            bar_ = "<span class='hb' style='width:{}px;background:{}'></span>".format(int(60 * abs(tot) / mx), "#1d7a46" if tot >= 0 else "#b3261e")
+            trs.append("<tr><td>{}</td><td>{:.1f}%</td><td>{:.1f}%</td><td>{}</td><td>{:+.1f}%</td><td class='{}'>{}</td><td class='{}'>{}</td>"
+                       "<td class='{}'>{}</td><td class='{}'><b>{}</b></td><td style='text-align:left'>{}</td></tr>".format(
+                           _html(sec), 100 * (wp or 0), 100 * (wb or 0), "-" if rps is None else "{:+.1f}%".format(100 * rps), 100 * (rbs or 0),
+                           cls(al), pct(al), cls(se), pct(se), cls(it), pct(it), cls(tot), pct(tot), bar_))
+        best = max(rows, key=lambda r: (r[5] or 0) + (r[6] or 0) + (r[7] or 0))
+        worst = min(rows, key=lambda r: (r[5] or 0) + (r[6] or 0) + (r[7] or 0))
+        lead = max((("sector allocation", a["alloc"]), ("stock selection", a["sel"]), ("interaction", a["inter"])), key=lambda kv: abs(kv[1] or 0))
+        story = ("You returned {:+.1f}% against {:+.1f}% for the benchmark, an active return of {:+.2f} points. The biggest driver was {} "
+                 "({:+.2f} pts). Your best sector was {} ({:+.2f} pts) and your weakest was {} ({:+.2f} pts).").format(
+            100 * a["port_ret"], 100 * a["bench_ret"], 100 * a["active"], lead[0], 100 * (lead[1] or 0),
+            best[0], 100 * ((best[5] or 0) + (best[6] or 0) + (best[7] or 0)), worst[0], 100 * ((worst[5] or 0) + (worst[6] or 0) + (worst[7] or 0)))
+        if a["alloc"] is not None and a["sel"] is not None:
+            story += (" Your sector bets helped more than your stock picks." if a["alloc"] > a["sel"] else
+                      " Your stock picks helped more than your sector bets.")
+        eff = "".join("<div><b>{}</b><span class='{}'>{} pts</span></div>".format(lab, cls(v), pct(v)) for lab, v in (
+            ("Active return", a["active"]), ("Allocation", a["alloc"]), ("Selection", a["sel"]), ("Interaction", a["inter"]),
+            ("Cash, costs & other", a["other"])))
+        blocks.append("<div class='att'><h3>{}</h3><small>{} | {} | {}</small><div class='eff'>{}</div><p>{}</p>"
+                      "<table><tr><th>Sector</th><th>Your weight</th><th>TSX weight</th><th>Your stocks' return</th><th>Sector return</th>"
+                      "<th>Allocation</th><th>Selection</th><th>Interaction</th><th>Total</th><th></th></tr>{}</table></div>".format(
+                          _html(GAME_TITLES.get(key, key).title()), _html(SCENARIO_NAMES.get(e.get("scenario"), e.get("scenario", ""))),
+                          _html(e["time"]), _html(a["model"]), eff, _html(story), "".join(trs)))
+    if not blocks:
+        return ("<h2>Performance attribution (Brinson)</h2><p>Play Time Machine, Portfolio Manager or Portfolio Architect to see where "
+                "your return came from.</p>")
+    return ("<h2>Performance attribution (Brinson)</h2>"
+            "<p>Attribution answers <i>why</i> a portfolio beat or trailed its benchmark. The Brinson model splits the active return "
+            "(your return minus the S&amp;P/TSX's) into three effects, sector by sector, that add up exactly:</p>"
+            "<div class='formula'><b>Allocation</b> = (w<sub>p</sub> &minus; w<sub>b</sub>) &times; (R<sub>b,sector</sub> &minus; R<sub>b</sub>)"
+            " &nbsp;&mdash; overweighting sectors that beat the benchmark<br>"
+            "<b>Selection</b> = w<sub>b</sub> &times; (R<sub>p,sector</sub> &minus; R<sub>b,sector</sub>)"
+            " &nbsp;&mdash; picking stocks that beat their own sector<br>"
+            "<b>Interaction</b> = (w<sub>p</sub> &minus; w<sub>b</sub>) &times; (R<sub>p,sector</sub> &minus; R<sub>b,sector</sub>)"
+            " &nbsp;&mdash; putting more money where your picks were good<br>"
+            "w = sector weight, R = return; p = your portfolio, b = benchmark (S&amp;P/TSX sector weights). Quarterly games are linked "
+            "across quarters with the Carino method; cash, trading costs and linking differences appear as &lsquo;other&rsquo;.</div>"
+            "<p>Source: Brinson, Hood and Beebower (1986); Brinson and Fachler (1985). Latest game of each type:</p>" + "".join(blocks))
 
 
 def player_report_html(g):
@@ -5982,6 +6666,7 @@ def player_report_html(g):
         detail.append("<div class='game'><h3>{} <small>latest: {:.0f}/100, {} - {}</small></h3><p>{}</p>{}</div>".format(
             title, last["score"], grade_for(last["score"])[0], last["time"], " &nbsp;|&nbsp; ".join(bits) or "",
             "<ul>" + li + "</ul>" if li else ""))
+    attr_html = attribution_html(g)
     try:
         files = sorted(f for f in os.listdir(g.user_dir()) if f.endswith(".txt"))
     except OSError:
@@ -5995,18 +6680,25 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;back
 td:nth-child(n+3){text-align:right}.gr{font-weight:700;color:#7a2f8f}.np td{color:#aaa}.sp{white-space:nowrap}
 .sp i{display:inline-block;width:5px;margin-right:1px;background:#c27bd9;vertical-align:bottom}
 .game{border-left:3px solid #c27bd9;padding:2px 14px;margin:14px 0}.game h3{margin:6px 0}.game small{color:#6b5b80;font-weight:400}
-.foot{color:#6b5b80;font-size:12px;margin-top:30px}@media print{.sp{display:none}}"""
+.foot{color:#6b5b80;font-size:12px;margin-top:30px}@media print{.sp{display:none}}
+.att{border:1px solid #e7d8f5;border-radius:10px;padding:10px 16px;margin:16px 0}.att h3{margin:6px 0 2px}
+.eff{display:flex;gap:10px;margin:10px 0}.eff div{flex:1;background:#f6effc;border-radius:8px;padding:8px 10px}
+.eff b{display:block;font-size:12px;color:#6b5b80}.eff span{font-size:20px;font-weight:700}
+.pos{color:#1d7a46}.neg{color:#b3261e}.att td{text-align:right}.att td:first-child{text-align:left}
+.formula{background:#faf7fd;border-left:3px solid #c27bd9;padding:8px 14px;font-size:14px}
+.hb{display:inline-block;height:9px;vertical-align:middle}"""
     return """<!DOCTYPE html><html><head><meta charset='utf-8'><title>{n} - TCF Analyst Academy report</title><style>{css}</style></head><body>
 <h1>TCF Analyst Academy - Player Report</h1><div class='sub'>Analyst: <b>{n}</b> &nbsp;|&nbsp; Updated {now} &nbsp;|&nbsp; Market data: {src}</div>
 <div class='hero'><div class='card'><b>Overall (latest score per game)</b><span>{ov:.0f}</span><em>{ogr} - {od} - {k} of {t} games played</em></div>{tracks}</div>
 <h2>Scores by game</h2><table><tr><th>Game</th><th>Track</th><th>Plays</th><th>Latest</th><th>Best</th><th>Average</th><th>Grade</th><th>Trend</th></tr>{rows}</table>
 <h2>Latest result and next steps</h2>{detail}
+{attr}
 <h2>Detailed game reports in this folder</h2><p>{files}</p>
 <div class='foot'>Grades use the University of Ottawa letter scale: {scale}. The overall score averages the latest score of each game played (Career Quest is not scored).
 This file is rewritten automatically after every game. Print it or save it as PDF from your browser.</div></body></html>""".format(
         n=_html(g.name), now=now, src=_html(DATA_SOURCE), css=css, ov=overall, ogr=ogr, od=odesc.title(), k=len(played),
         t=len(GAME_TITLES) - 1, tracks=tracks, rows="".join(rows), detail="".join(detail) or "<p>No games played yet.</p>",
-        files="<br>".join(_html(f) for f in files) or "None yet.", scale=scale)
+        files="<br>".join(_html(f) for f in files) or "None yet.", scale=scale, attr=attr_html)
 
 
 class ProfileState(State):
@@ -8652,6 +9344,135 @@ def tsx_stats(scn):
                 cost=0.0, active=0.0, exante=None, freq="monthly" if monthly else "quarterly")
 
 
+# ---------------------------------------------------------------- BRINSON ATTRIBUTION
+#  Brinson-Hood-Beebower (1986) with the Brinson-Fachler (1985) allocation term:
+#    allocation_s  = (w_p,s - w_b,s) x (R_b,s - R_b)      did you overweight sectors that beat the benchmark?
+#    selection_s   =  w_b,s x (R_p,s - R_b,s)             did your stocks beat their own sector?
+#    interaction_s = (w_p,s - w_b,s) x (R_p,s - R_b,s)    did you put MORE money where your stock picks were good?
+#  Summed over sectors, the three effects add up exactly to portfolio return minus benchmark return.
+BRINSON_HELP = ("Brinson attribution splits your return minus the benchmark's into three effects, sector by sector. "
+                "ALLOCATION = (your sector weight - benchmark weight) x (sector return - benchmark return): rewarded for "
+                "overweighting sectors that beat the market. SELECTION = benchmark weight x (your stocks' return in the sector - "
+                "the sector's return): rewarded for picking stocks that beat their own sector. INTERACTION = (your weight - "
+                "benchmark weight) x (your stocks' return - sector return): rewarded for putting more money where your picks were "
+                "good. The three add up to your active return.")
+
+
+def stock_year_return(st):
+    return math.prod(1 + r for r in st.rets_m) - 1 if st.rets_m else st.path[-1] / st.path[0] - 1
+
+
+def brinson_single(stocks, weights, scn):
+    """One-period Brinson for a buy-and-hold portfolio held for the scenario year, vs the sector-weighted S&P/TSX."""
+    tot = sum(weights) or 1.0
+    wp = {s: 0.0 for s in SECTORS}
+    num = {s: 0.0 for s in SECTORS}
+    for st, w in zip(stocks, weights):
+        wp[st.sector] += w / tot
+        num[st.sector] += w / tot * stock_year_return(st)
+    rbs = {s: math.prod(1 + r for r in scn.sector_r[s]) - 1 for s in SECTORS}
+    rb = sum(scn.bench_w[s] * rbs[s] for s in SECTORS)
+    rows, A = [], dict(alloc=0.0, sel=0.0, inter=0.0)
+    for s in SECTORS:
+        wb = scn.bench_w[s]
+        rps = num[s] / wp[s] if wp[s] > 0 else rbs[s]
+        a, se, it = (wp[s] - wb) * (rbs[s] - rb), wb * (rps - rbs[s]), (wp[s] - wb) * (rps - rbs[s])
+        A["alloc"] += a
+        A["sel"] += se
+        A["inter"] += it
+        rows.append([s, wp[s], wb, rps if wp[s] > 0 else None, rbs[s], a, se, it])
+    rp = sum(num.values())
+    return dict(model="Brinson-Hood-Beebower, one period (buy and hold)", port_ret=rp, bench_ret=rb, active=rp - rb,
+                alloc=A["alloc"], sel=A["sel"], inter=A["inter"], other=0.0, rows=rows)
+
+
+def brinson_from_analysis(a, scn):
+    """Same three effects for a quarterly-traded portfolio (Time Machine / Portfolio Manager), Carino-linked over 4 quarters."""
+    rows = []
+    for s in SECTORS:
+        al, se, it = a["sect3"][s]
+        rows.append([s, a["wp_avg"][s], scn.bench_w[s], a["sect_rp"][s], a["sect_tot"][s], al, se, it])
+    return dict(model="Brinson-Hood-Beebower, quarterly, Carino-linked", port_ret=a["p_ret"], bench_ret=a["b_ret"], active=a["active"],
+                alloc=a["alloc"], sel=a["sel_pure"], inter=a["inter"], other=a["other"], rows=rows)
+
+
+def attr_record(b):
+    """Compact, JSON-safe copy for the player's history and report."""
+    r4 = lambda v: None if v is None else round(v, 5)
+    return dict(model=b["model"], port_ret=r4(b["port_ret"]), bench_ret=r4(b["bench_ret"]), active=r4(b["active"]),
+                alloc=r4(b["alloc"]), sel=r4(b["sel"]), inter=r4(b["inter"]), other=r4(b["other"]),
+                rows=[[x[0]] + [r4(v) for v in x[1:]] for x in b["rows"]])
+
+
+def attr_lines(b):
+    """Plain-text attribution table for the per-game .txt reports."""
+    L = ["", "PERFORMANCE ATTRIBUTION - " + b["model"],
+         "Portfolio {:+.2f}%  Benchmark (S&P/TSX sectors) {:+.2f}%  Active {:+.2f} pts".format(100 * b["port_ret"], 100 * b["bench_ret"], 100 * b["active"]),
+         "Allocation {:+.2f}  Selection {:+.2f}  Interaction {:+.2f}  Other (cash, costs, linking) {:+.2f}  (percentage points)".format(
+             100 * b["alloc"], 100 * b["sel"], 100 * b["inter"], 100 * b["other"]),
+         "{:<14}{:>8}{:>8}{:>10}{:>10}{:>9}{:>9}{:>9}{:>9}".format("Sector", "Your w", "Bench w", "Your ret", "Sect ret", "Alloc", "Select", "Inter", "Total")]
+    for s, wp, wb, rps, rbs, a, se, it in sorted(b["rows"], key=lambda x: -abs(x[5] + x[6] + x[7])):
+        L.append("{:<14}{:>7.1f}%{:>7.1f}%{:>10}{:>9.1f}%{:>9.2f}{:>9.2f}{:>9.2f}{:>9.2f}".format(
+            s, 100 * wp, 100 * wb, "-" if rps is None else "{:+.1f}%".format(100 * rps), 100 * rbs, 100 * a, 100 * se, 100 * it, 100 * (a + se + it)))
+    L.append("How to read it: " + BRINSON_HELP)
+    return L
+
+
+# Bank of Canada overnight target on 31 December of the year before each holding year (risk-free rate for the yearly test)
+BOC_RATE_DEC31 = {2008: 4.25, 2009: 1.50, 2010: 0.25, 2011: 1.00, 2012: 1.00, 2013: 1.00, 2014: 1.00, 2015: 1.00, 2016: 0.50,
+                  2017: 0.50, 2018: 1.00, 2019: 1.75, 2020: 1.75, 2021: 0.25, 2022: 0.25, 2023: 4.25, 2024: 5.00, 2025: 3.25}
+YEARLY_STRATS = ["MOMENTUM", "LOW VOL", "EQUAL WEIGHT"]
+
+
+def yearly_years():
+    return [y for y in range(YEARLY_FIRST, YEARLY_LAST + 1) if str(y) in (YEARLY.get("tsx") or {})]
+
+
+def yearly_pool(year, ex_energy=False):
+    sec = YEARLY.get("sector", YEARLY_UNIVERSE)
+    return [(sym, d[str(year)]) for sym, d in sorted((YEARLY.get("stocks") or {}).items())
+            if str(year) in d and not (ex_energy and sec.get(sym) == "Energy")]
+
+
+def yearly_run(year, strat, n=5, rebalance=True, cost=None, ex_energy=False):
+    """Price-only screen formed on 31 Dec of year-1 and held for the calendar year (monthly returns)."""
+    cost = TCF["TXN_COST"] if cost is None else cost
+    pool = yearly_pool(year, ex_energy)
+    if strat == "MOMENTUM":
+        picks = sorted(pool, key=lambda p: -p[1]["m"])[:n]
+    elif strat == "LOW VOL":
+        picks = sorted(pool, key=lambda p: p[1]["v"])[:n]
+    else:
+        picks = pool
+    if not picks:
+        return None
+    w = [1.0 / len(picks)] * len(picks)
+    val = 1 - cost
+    hold, path, rr, turnover, costs = [val * x for x in w], [val], [], 1.0, cost
+    for t in range(12):
+        hold = [h * (1 + picks[i][1]["r"][t]) for i, h in enumerate(hold)]
+        nv = sum(hold)
+        if rebalance and t < 11 and (t + 1) % 3 == 0:
+            traded = sum(abs(h - nv * x) for h, x in zip(hold, w)) / 2
+            turnover += traded / nv
+            c = traded * cost * 2
+            costs += c / nv
+            nv -= c
+            hold = [nv * x for x in w]
+        rr.append(nv / path[-1] - 1)
+        path.append(nv)
+    tsx = 1.0
+    for r in YEARLY["tsx"][str(year)]:
+        tsx *= 1 + r
+    sd = stdev(rr) * math.sqrt(12)
+    peak, mdd = path[0], 0.0
+    for v in path:
+        peak, mdd = max(peak, v), min(mdd, v / max(peak, v) - 1)
+    ret, rf = path[-1] - 1, BOC_RATE_DEC31.get(year, 1.0) / 100
+    return dict(ret=ret, vol=sd, sharpe=(ret - rf) / max(1e-9, sd), mdd=mdd, turnover=turnover, cost=costs,
+                active=ret - (tsx - 1), tsx=tsx - 1, n=len(picks), picks=[p[0] for p in picks])
+
+
 def num(v, fmt, none="n/m"):
     return none if v is None else fmt.format(v)
 
@@ -8984,7 +9805,7 @@ class SDResultState(State):
 # ====================================================================================================
 #  FACTOR LAB  -  learn the factors, pick a strategy, build it, then backtest it in every period
 # ====================================================================================================
-FL_TRACK = ["LEARN", "BUILD", "RESULTS", "ALL PERIODS"]
+FL_TRACK = ["LEARN", "BUILD", "RESULTS", "ALL PERIODS", "EVERY YEAR"]
 
 
 def fl_run(scn, factor, n, rebalance):
@@ -9130,6 +9951,7 @@ class FLResultState(State):
         for raw in sorted(RAW_SCENARIOS, key=lambda r: SCN_T0[r["id"]]):
             scn = fl.scn if raw["id"] == fl.scn.raw["id"] else Scenario(raw)
             self.periods.append((raw, {k: fl_run(scn, k, fl.n, fl.rebal)[1] for k in strategies}))
+        self.years = [(y, {k: yearly_run(y, k, fl.n, fl.rebal) for k in YEARLY_STRATS}) for y in yearly_years()]
         g.record("fl", self.score, scenario=fl.scn.raw["id"], factor=fl.factor, rank=self.rank, n=fl.n, rebalance=fl.rebal,
                  ret=round(self.res[fl.factor]["ret"], 4), tsx=round(self.res["MARKET"]["ret"], 4))
         L = ["FACTOR LAB REPORT - {}".format(g.name), "Period: {} ({})".format(fl.scn.raw["reveal_title"], fl.scn.raw["reveal_date"]),
@@ -9145,7 +9967,7 @@ class FLResultState(State):
         self.g.sfx.play("fanfare" if self.rank <= 3 else "page")
 
     def flip(self):
-        self.page = 1 - self.page
+        self.page = (self.page + 1) % 3
         self.stage = FL_TRACK[2 + self.page]
         self.g.sfx.play("page")
 
@@ -9154,9 +9976,9 @@ class FLResultState(State):
         self.g.arcade.draw(s)
         self.draw_track(s, "FACTOR LAB")
         self.home_btn(s)
-        (self.draw_one if self.page == 0 else self.draw_all)(s)
+        (self.draw_one, self.draw_all, self.draw_years)[self.page](s)
         b0 = (24, 640, 240, 44)
-        button(s, b0, "ALL PERIODS >" if self.page == 0 else "< THIS PERIOD", self.hot(b0), color=BLUE, size=13)
+        button(s, b0, ("ALL PERIODS >", "EVERY YEAR >", "< THIS PERIOD")[self.page], self.hot(b0), color=BLUE, size=13)
         self.add_btn(b0, self.flip, sound=None)
         b1, b2 = (W // 2 - 110, 640, 220, 44), (W - 254, 640, 230, 44)
         button(s, b1, "NEW PERIOD", self.hot(b1), color=(150, 60, 200), size=14)
@@ -9195,16 +10017,19 @@ class FLResultState(State):
         for j, k in enumerate(strategies):
             short = {"PROFITABILITY": "PROFIT", "INVESTMENT": "INVEST", "MOMENTUM": "MOMENT.", "COMBINED": "COMBINED"}.get(k, k)
             text(s, short, x0 + j * cw + cw - 8, fr.y + 18, 11, PINK if k == self.fl.factor else CYAN, "right", False)
+        rh = (fr.h - 52) // max(1, len(self.periods))
         for i, (raw, res) in enumerate(self.periods):
-            y = fr.y + 52 + i * 70
-            text(s, fit(raw["reveal_title"], 12, 190), fr.x + 16, y, 12, WHITE, shadow=False)
-            text(s, "from " + raw["reveal_date"], fr.x + 16, y + 18, 11, GREY, shadow=False)
+            y = fr.y + 42 + i * rh
+            if i % 2:
+                pygame.draw.rect(s, (40, 26, 62), (fr.x + 6, y - 3, fr.w - 12, rh - 2), border_radius=4)
+            text(s, fit(nice_title(raw["reveal_title"]), 11, 190), fr.x + 16, y, 11, WHITE, shadow=False)
+            text(s, "from " + raw["reveal_date"], fr.x + 16, y + 16, 10, GREY, shadow=False)
             best = max(res, key=lambda k: res[k]["sharpe"])
             for j, k in enumerate(strategies):
                 r = res[k]
                 col = GREEN if k == best else (PINK if k == self.fl.factor else WHITE)
-                text(s, "{:.2f}".format(r["sharpe"]), x0 + j * cw + cw - 8, y, 14, col, "right", False)
-                text(s, "{:+.0f}%".format(100 * r["ret"]), x0 + j * cw + cw - 8, y + 20, 11, GREY, "right", False)
+                text(s, "{:.2f}".format(r["sharpe"]), x0 + j * cw + cw - 8, y, 13, col, "right", False)
+                text(s, "{:+.0f}%".format(100 * r["ret"]), x0 + j * cw + cw - 8, y + 17, 10, GREY, "right", False)
         fr2 = frame(s, (24, 490, 976, 136), color=DGREY, fill=BLACK, title="LESSONS")
         text_wrap(s, "No factor wins every period. That is why factor investors diversify across factors, and why a single good backtest "
                      "proves little: published anomalies have shrunk by roughly half after publication. Small samples (16 stocks, one "
@@ -9212,14 +10037,85 @@ class FLResultState(State):
                   fr2.w - 32, 13, WHITE, line_h=18)
         src_line(s, H - 14, " (small universe, long-only)")
 
+    def draw_years(self, s):
+        text_outline(s, "EVERY YEAR SINCE {}: PRICE-ONLY SCREENS".format(YEARLY_FIRST), W // 2, 58, 20, YELLOW, px=2)
+        text(s, fit("Top {} of ~75 large Canadian stocks by 12-2 momentum or lowest volatility, chosen each 31 Dec ({}); "
+                    "green = beat the S&P/TSX".format(self.fl.n, "quarterly rebalance" if self.fl.rebal else "buy & hold"), 12, W - 60),
+             W // 2, 86, 12, PINK, "center", False)
+        fr = frame(s, (24, 106, 976, 470), color=BLUE)
+        if not self.years:
+            text_wrap(s, "This page needs the Yahoo Finance download. Run the game on a computer with internet once "
+                         "(python3 TCF_Time_machine.py --refresh-data); the prices are then saved and used here.",
+                      fr.x + 30, fr.y + 60, fr.w - 60, 15, WHITE, line_h=22)
+            return
+        heads = [("HOLDING YEAR", 150, "l"), ("S&P/TSX", 120, "r"), ("MOMENTUM", 150, "r"), ("LOW VOL", 150, "r"),
+                 ("EQUAL WEIGHT", 150, "r"), ("STOCKS", 90, "r")]
+        x = fr.x + 20
+        xs = []
+        for h, w_, a in heads:
+            xs.append((x, w_, a))
+            text(s, h, x + (w_ if a == "r" else 0), fr.y + 14, 11, CYAN, "right" if a == "r" else "left", False)
+            x += w_
+        rh = min(20, (fr.h - 110) // len(self.years))
+        for i, (y, res) in enumerate(self.years):
+            yy = fr.y + 36 + i * rh
+            tsx = res["EQUAL WEIGHT"]["tsx"]
+            vals = [str(y), "{:+.1f}%".format(100 * tsx)]
+            cols = [WHITE, GREY]
+            for k in YEARLY_STRATS:
+                r = res[k]
+                vals.append("{:+.1f}%".format(100 * r["ret"]) if r else "-")
+                cols.append((GREEN if r["active"] > 0 else RED) if r else GREY)
+            vals.append(str(res["EQUAL WEIGHT"]["n"]))
+            cols.append(GREY)
+            for (x0, w_, a), v, c in zip(xs, vals, cols):
+                text(s, v, x0 + (w_ if a == "r" else 0), yy, 12, c, "right" if a == "r" else "left", False)
+        yy = fr.y + 36 + len(self.years) * rh + 8
+        pygame.draw.line(s, DGREY, (fr.x + 16, yy - 4), (fr.right - 16, yy - 4), 1)
+        labels = ["Avg vs TSX", "Beat TSX", "t-statistic"]
+        for li, lab in enumerate(labels):
+            text(s, lab, xs[0][0], yy + li * 20, 12, YELLOW, shadow=False)
+        for j, k in enumerate(YEARLY_STRATS):
+            act = [res[k]["active"] for _, res in self.years if res[k]]
+            if len(act) < 3:
+                continue
+            m, sd = sum(act) / len(act), stdev(act)
+            t = m / (sd / math.sqrt(len(act))) if sd > 0 else 0
+            x0, w_, a = xs[2 + j]
+            text(s, "{:+.1f} pp".format(100 * m), x0 + w_, yy, 12, GREEN if m > 0 else RED, "right", False)
+            text(s, "{} of {}".format(sum(1 for v in act if v > 0), len(act)), x0 + w_, yy + 20, 12, WHITE, "right", False)
+            text(s, "{:.2f}".format(t), x0 + w_, yy + 40, 12, GREEN if abs(t) >= 2 else WHITE, "right", False)
+        text_wrap(s, "A t-statistic above about 2 means the average edge is unlikely to be luck. "
+                     "The list is today's survivors, which flatters every screen a little, and the index excludes dividends.",
+                  fr.x + 10, fr.bottom + 8, fr.w - 20, 11, GREY, line_h=14)
+        src_line(s, H - 14, " (price-only, every year)")
+
 
 # ====================================================================================================
 #  PORTFOLIO ARCHITECT  -  manual weights vs equal weight and minimum variance; max-Sharpe revealed afterwards
 # ====================================================================================================
-PA_TRACK = ["BUILD", "SHOCK", "RESULTS"]
+PA_TRACK = ["BUILD", "WHAT HAPPENED", "RESULTS", "ATTRIBUTION"]
 PA_CAP = 0.075          # portfolio-construction exercise cap (NOT the position-sizing lecture's buy/hold limits)
 PA_APPROACHES = ["MANUAL", "EQUAL", "MINVAR"]
 PA_LABEL = {"MANUAL": "MANUAL", "EQUAL": "EQUAL WEIGHT", "MINVAR": "MIN VARIANCE", "MAXSHARPE": "MAX SHARPE"}
+PA_N = 16
+
+
+def macro_tiles(scn, q=0):
+    """Ten market indicators known at the start of quarter q (0 = decision date)."""
+    m = scn.macro[q]
+    t = [("BoC RATE", "{:.2f}%".format(m["rate"])), ("10Y GOC", "{:.2f}%".format(m["y10"])), ("CPI y/y", "{:.1f}%".format(m["cpi"])),
+         ("UNEMPLOY.", "{:.1f}%".format(m["unemp"])), ("REAL GDP", "{:+.1f}%".format(m["gdp"])), ("WTI OIL", "US${:.0f}".format(m["oil"])),
+         ("CAD/USD", "{:.2f}".format(m["cad"]))]
+    if "gold" in m:
+        t.append(("GOLD", "US${:,.0f}".format(m["gold"])))
+    if "copper" in m:
+        t.append(("COPPER", "US${:.2f}".format(m["copper"])))
+    if q == 0 and "tsx12" in scn.macro[0]:
+        t.append(("TSX 12M", "{:+.0f}%".format(scn.macro[0]["tsx12"])))
+    elif "fed" in m:
+        t.append(("US FED", "{:.2f}%".format(m["fed"])))
+    return t
 
 
 class PAState(State):
@@ -9229,10 +10125,13 @@ class PAState(State):
         super().__init__(g)
         scn = lab_scenario(g)
         pool = list(scn.stocks)
-        if len(pool) > 18:
-            pool = sorted(pool, key=lambda st: st.ticker)
-            lab_rng(g, "pa").shuffle(pool)
-            pool = sorted(pool[:18], key=lambda st: st.name)
+        if len(pool) > PA_N:
+            pool = sorted(pool, key=lambda st: (not st.core, st.ticker))
+            core, rest = [x for x in pool if x.core], [x for x in pool if not x.core]
+            r = lab_rng(g, "pa")
+            r.shuffle(core)
+            r.shuffle(rest)
+            pool = sorted((core[:10] + rest)[:PA_N], key=lambda st: st.name)
         self.scn, self.stocks = scn, pool
         n = len(pool)
         self.rf = scn.macro[0]["rate"] / 100
@@ -9246,11 +10145,13 @@ class PAState(State):
         for a in pool:
             cs = [lab_cov(a, b) / (lab_vol(a) * lab_vol(b)) for b in pool if b is not a]
             self.avgcorr.append(sum(cs) / len(cs))
+        self.focus = 0
 
     def weights(self):
         return self.manual if self.approach == "MANUAL" else self.port[self.approach]
 
     def adj(self, i, d):
+        self.focus = i
         if self.approach != "MANUAL":
             return
         self.manual[i] = max(0.0, min(0.20, round((self.manual[i] + d) * 1000) / 1000))
@@ -9266,7 +10167,7 @@ class PAState(State):
         return errs
 
     def lock(self):
-        self.g.goto(PAShockState(self.g, self))
+        self.g.goto(PAHistoryState(self.g, self))
 
     def set_app(self, a):
         self.approach = a
@@ -9282,155 +10183,182 @@ class PAState(State):
         self.g.arcade.draw(s)
         self.draw_track(s, "PORTFOLIO ARCHITECT")
         self.home_btn(s)
-        text_outline(s, "PORTFOLIO ARCHITECT: $1,000,000 TO DEPLOY", W // 2, 60, 22, YELLOW, px=2)
-        text(s, "Long-only  |  fully invested  |  max 7.5% per stock (construction exercise)  |  date hidden", W // 2, 92, 12, PINK, "center", False)
+        text_outline(s, "PORTFOLIO ARCHITECT: $1,000,000 TO DEPLOY", W // 2, 56, 21, YELLOW, px=2)
+        text(s, "Long-only  |  fully invested  |  max 7.5% per stock  |  date hidden - decide from the data below", W // 2, 84, 12, PINK, "center", False)
+        # macro strip
+        tiles = macro_tiles(self.scn)
+        tw = (W - 48) // len(tiles)
+        for i, (lbl, val) in enumerate(tiles):
+            r = pygame.Rect(24 + i * tw, 104, tw - 6, 44)
+            pygame.draw.rect(s, PANEL, r, border_radius=5)
+            pygame.draw.rect(s, (90, 60, 150), r, 1, border_radius=5)
+            text(s, lbl, r.x + 7, r.y + 4, 10, CYAN, shadow=False)
+            text(s, val, r.x + 7, r.y + 20, 15, WHITE, shadow=False)
         for i, a in enumerate(PA_APPROACHES):
-            br = (24 + i * 330, 112, 316, 36)
-            button(s, br, PA_LABEL[a], self.hot(br), color=(170, 70, 230) if a == self.approach else DGREY, size=13)
+            br = (24 + i * 330, 154, 316, 30)
+            button(s, br, PA_LABEL[a], self.hot(br), color=(170, 70, 230) if a == self.approach else DGREY, size=12)
             self.add_btn(br, lambda a=a: self.set_app(a), sound="blip")
         w = self.weights()
-        cols = [("COMPANY", 200), ("SECTOR", 110), ("HIST RET", 76), ("VOL", 56), ("BETA", 52), ("AVG CORR", 80)]
-        x0, y0 = 30, 158
+        cols = [("COMPANY", 168, "l"), ("SECTOR", 92, "l"), ("MKT CAP", 62, "r"), ("P/E", 42, "r"), ("DIV", 44, "r"),
+                ("REV GR", 54, "r"), ("EBITDA", 56, "r"), ("12M RET", 60, "r"), ("VOL", 44, "r"), ("BETA", 44, "r"), ("CORR", 44, "r")]
+        x0, y0 = 28, 192
         x = x0
-        for lbl, cw in cols:
-            text(s, lbl, x, y0, 11, CYAN, shadow=False)
+        for lbl, cw, al in cols:
+            text(s, lbl, x + (cw - 4 if al == "r" else 0), y0, 10, CYAN, "right" if al == "r" else "left", False)
             x += cw
-        text(s, "WEIGHT", 640, y0, 11, CYAN, shadow=False)
-        rh = 24
+        text(s, "WEIGHT", 790, y0, 10, CYAN, shadow=False)
+        rh = 23
         for i, st in enumerate(self.stocks):
-            y = y0 + 18 + i * rh
-            if pygame.Rect(24, y - 2, 976, rh - 2).collidepoint(self.mouse):
-                pygame.draw.rect(s, (60, 24, 84), (24, y - 2, 976, rh - 2))
-            vals = [(fit(st.name, 13, 192), WHITE), (fit(st.sector, 12, 104), SECTOR_COLOR.get(st.sector, WHITE)),
-                    ("{:+.0f}%".format(st.mom), GREEN if st.mom >= 0 else RED), ("{:.0f}%".format(100 * lab_vol(st)), WHITE),
-                    ("{:.2f}".format(st.beta), WHITE), ("{:.2f}".format(self.avgcorr[i]), WHITE)]
+            y = y0 + 16 + i * rh
+            row = pygame.Rect(24, y - 2, 976, rh - 1)
+            if row.collidepoint(self.mouse):
+                self.focus = i
+            if i == self.focus:
+                pygame.draw.rect(s, (60, 24, 84), row)
+            est = "~" if st.est else ""
+            vals = [(fit(st.name, 12, 162), WHITE, "l"), (fit(st.sector, 11, 88), SECTOR_COLOR.get(st.sector, WHITE), "l"),
+                    (("${:.0f}B".format(st.mcap) if st.mcap >= 1 else "${:.1f}B".format(st.mcap)) if st.mcap else "n/a", WHITE, "r"),
+                    ("{:.0f}".format(st.pe) if st.pe else "n/m", WHITE, "r"), ("{:.1f}%".format(st.dy), WHITE, "r"),
+                    (est + "{:+.0f}%".format(st.revg) if st.revg is not None else "n/a", WHITE, "r"),
+                    (est + "{:.0f}%".format(st.ebitda) if st.ebitda is not None else "n/a", WHITE, "r"),
+                    ("{:+.0f}%".format(st.mom), GREEN if st.mom >= 0 else RED, "r"), ("{:.0f}%".format(100 * lab_vol(st)), WHITE, "r"),
+                    ("{:.2f}".format(st.beta), WHITE, "r"), ("{:.2f}".format(self.avgcorr[i]), WHITE, "r")]
             x = x0
-            for (v, col), (lbl, cw) in zip(vals, cols):
-                text(s, v, x, y + 2, 13, col, shadow=False)
+            for (v, col, al), (lbl, cw, _) in zip(vals, cols):
+                text(s, v, x + (cw - 4 if al == "r" else 0), y + 2, 12, col, "right" if al == "r" else "left", False)
                 x += cw
             if self.approach == "MANUAL":
-                b1 = (606, y, 26, rh - 4)
+                b1 = (752, y, 24, rh - 4)
                 button(s, b1, "-", self.hot(b1), color=RED, size=12)
                 self.add_btn(b1, lambda i=i: self.adj(i, -0.005), sound=None)
-                b2 = (880, y, 26, rh - 4)
+                b2 = (916, y, 24, rh - 4)
                 button(s, b2, "+", self.hot(b2), color=GREEN, size=12)
                 self.add_btn(b2, lambda i=i: self.adj(i, 0.005), sound=None)
             col = RED if w[i] > PA_CAP + 1e-6 else GREEN
-            bar(s, (640, y + 4, 230, 12), w[i] / 0.10, col, limit=PA_CAP / 0.10)
-            text(s, "{:.1f}%".format(100 * w[i]), W - 30, y + 2, 13, col, "right", False)
-        by = y0 + 18 + len(self.stocks) * rh + 4
+            bar(s, (782, y + 5, 128, 10), w[i] / 0.10, col, limit=PA_CAP / 0.10)
+            text(s, "{:.1f}%".format(100 * w[i]), W - 26, y + 2, 12, col, "right", False)
+        by = y0 + 16 + len(self.stocks) * rh + 4
+        st = self.stocks[self.focus]
+        info = "{}: {}.  P/B {}  |  operating profitability {}  |  asset growth {}  |  {}".format(
+            st.name, st.desc, "{:.1f}".format(st.pb) if st.pb else "n/a",
+            "{:.0f}%".format(st.opprof) if st.opprof is not None else "n/a",
+            "{:+.0f}%".format(st.assetg) if st.assetg is not None else "n/a",
+            "estimates (~) are sector-typical" if st.est else "annual-report values")
+        text(s, fit(info, 11, W - 56), 28, by, 11, GOLD, shadow=False)
         vol = lab_port_vol(w, self.stocks)
         exp = sum(self.mu[i] * w[i] for i in range(len(w)))
         effn = 1 / max(1e-9, sum(x * x for x in w))
         sect = {}
-        for i, st in enumerate(self.stocks):
-            sect[st.sector] = sect.get(st.sector, 0) + w[i]
+        for i, st_ in enumerate(self.stocks):
+            sect[st_.sector] = sect.get(st_.sector, 0) + w[i]
         big = max(sect.items(), key=lambda kv: kv[1])
         errs = self.checks(w)
-        text(s, "EST. VOL {:.1f}%     EXP. RETURN {:.1f}%     EFFECTIVE # STOCKS {:.1f}     LARGEST SECTOR {} {:.0f}%".format(
-            100 * vol, 100 * exp, effn, big[0], 100 * big[1]), 30, by, 12, WHITE, shadow=False)
-        text(s, ("X " + "; ".join(errs)) if errs else "All constraints met.", 30, by + 18, 12, RED if errs else GREEN, shadow=False)
-        text(s, "Hist ret = past 12 months. Risk & expected returns are illustrative estimates (IPS caps: 6% at purchase, 8% at any time).",
-             30, 652, 10, GREY, shadow=False)
-        br = (W - 254, 636, 230, 46)
+        text(s, "EST. VOL {:.1f}%   EXP. RETURN {:.1f}%   EFFECTIVE # STOCKS {:.1f}   LARGEST SECTOR {} {:.0f}%".format(
+            100 * vol, 100 * exp, effn, big[0], 100 * big[1]), 28, by + 20, 12, WHITE, shadow=False)
+        text(s, ("X " + "; ".join(errs)) if errs else "All constraints met.", 28, by + 40, 12, RED if errs else GREEN, shadow=False)
+        text(s, "12M RET = past 12 months; VOL/BETA/CORR from trailing prices; fundamentals approximate. Hover a row for details.",
+             28, 662, 10, GREY, shadow=False)
+        br = (W - 254, 636, 230, 44)
         button(s, br, "LOCK IN >", self.hot(br), size=15)
         self.add_btn(br, self.lock, sound=None)
 
 
-class PAShockState(State):
-    """Mandatory market shock: estimate the hit, then see it - before any results are shown."""
-    track, stage = PA_TRACK, "SHOCK"
+class PAHistoryState(State):
+    """After locking in: what actually happened that year - the story, the macro path, the sector returns. No quiz, no grade."""
+    track, stage = PA_TRACK, "WHAT HAPPENED"
 
     def __init__(self, g, pa):
         super().__init__(g)
-        self.pa = pa
+        self.pa, scn = pa, pa.scn
         w = pa.weights()
-        sect = {}
-        for i, st in enumerate(pa.stocks):
-            sect[st.sector] = sect.get(st.sector, 0) + w[i]
-        self.sec, self.secw = max(sect.items(), key=lambda kv: kv[1])
-        self.loss = self.shock_loss(w)
-        self.loss_ew = self.shock_loss(pa.port["EQUAL"])
-        self.loss_mv = self.shock_loss(pa.port["MINVAR"])
-        right = self.loss
-        cands = [right * 0.5, right * 2.0, -0.20, -0.20 / max(1, sum(1 for x in w if x > 0.001))]
-        vals = [right]
-        for c in cands:
-            if all(abs(c - v) > 0.004 for v in vals) and len(vals) < 4:
-                vals.append(c)
-        while len(vals) < 4:
-            vals.append(right - 0.01 * len(vals))
-        g.rng.shuffle(vals)
-        self.opts, self.ans = vals, vals.index(right)
-        self.chosen = None
-
-    def shock_loss(self, w):
-        return sum(-0.20 * w[i] for i, st in enumerate(self.pa.stocks) if st.sector == self.sec)
-
-    def choose(self, k):
-        if self.chosen is None:
-            self.chosen = k
-            self.g.sfx.play("good" if k == self.ans else "bad")
+        self.wsect = {sec: 0.0 for sec in SECTORS}
+        for st, x in zip(pa.stocks, w):
+            self.wsect[st.sector] += x
+        self.sect = {sec: math.prod(1 + r for r in scn.sector_r[sec]) - 1 for sec in SECTORS}
+        tsx = tsx_stats(scn)
+        self.tsx_ret = tsx["ret"]
+        self.tsx_q = []
+        v = 1.0
+        for q in range(4):
+            v *= 1 + scn.tsx_r[q]
+            self.tsx_q.append(v - 1)
 
     def go(self):
-        if self.chosen is not None:
-            self.g.goto(PAResultState(self.g, self.pa, self))
+        self.g.goto(PAResultState(self.g, self.pa))
 
     def event(self, e):
         if super().event(e):
             return
-        if e.type == pygame.KEYDOWN:
-            if pygame.K_1 <= e.key <= pygame.K_4:
-                self.choose(e.key - pygame.K_1)
-            elif e.key == pygame.K_RETURN:
-                self.go()
+        if e.type == pygame.KEYDOWN and e.key == pygame.K_RETURN:
+            self.go()
 
     def draw(self, s):
         self.begin_draw()
         self.g.arcade.draw(s)
         self.draw_track(s, "PORTFOLIO ARCHITECT")
-        text_outline(s, "MARKET SHOCK: {} FALLS 20% OVERNIGHT".format(self.sec.upper()), W // 2, 62, 22, RED, px=2)
-        text(s, "It hits the sector where YOUR portfolio is most exposed ({:.1f}% of it). Before you see any results, estimate the damage.".format(
-            100 * self.secw), W // 2, 96, 12, PINK, "center", False)
-        fr = frame(s, (60, 124, W - 120, 72), color=BLUE)
-        text(s, "Every {} stock you hold drops 20%. Everything else is unchanged.".format(self.sec), fr.x + 20, fr.y + 14, 15, WHITE)
-        text(s, "What is the immediate loss on your $1,000,000 portfolio?", fr.x + 20, fr.y + 40, 15, GOLD)
-        for k, v in enumerate(self.opts):
-            r = pygame.Rect(60, 212 + k * 54, W - 120, 46)
-            col, fill = BLUE, PANEL
-            if self.chosen is not None:
-                if k == self.ans:
-                    col, fill = GREEN, (20, 60, 40)
-                elif k == self.chosen:
-                    col, fill = RED, (70, 16, 30)
-            elif r.collidepoint(self.mouse):
-                col = PINK
-            frame(s, r, color=col, fill=fill)
-            text(s, str(k + 1), r.x + 22, r.y + 11, 20, PINK)
-            text(s, "{}  ({:.1f}%)".format(rd_money(v * 1_000_000), 100 * v), r.x + 60, r.y + 12, 17, WHITE)
-            self.add_btn(r, lambda k=k: self.choose(k), sound=None)
-        if self.chosen is not None:
-            ok = self.chosen == self.ans
-            fr2 = frame(s, (60, 436, W - 120, 186), color=GREEN if ok else RED, fill=BLACK, title="WHY")
-            text_wrap(s, "Loss = 20% x your weight in {} = 20% x {:.1f}% = {:.1f}% ({}). For comparison, equal weight would lose {:.1f}% "
-                         "and minimum variance {:.1f}%. Holding many stocks is not the same as being diversified: names in the same sector "
-                         "share a common shock, so what matters is how much sits in one place.".format(
-                             self.sec, 100 * self.secw, 100 * self.loss, rd_money(self.loss * 1_000_000), 100 * self.loss_ew, 100 * self.loss_mv),
-                      fr2.x + 18, fr2.y + 18, fr2.w - 36, 14, WHITE, line_h=20)
-            br = (W - 314, 636, 290, 48)
-            button(s, br, "SEE ONE-YEAR RESULTS >", self.hot(br), size=14)
-            self.add_btn(br, self.go)
-        else:
-            text(s, "This step is required - press 1-4 or click.", W // 2, 450, 14, GREY, "center")
+        scn = self.pa.scn
+        text_outline(s, "WHAT HAPPENED: {}".format(scn.raw["reveal_title"]), W // 2, 54, 19, YELLOW, px=2)
+        fr = frame(s, (24, 102, 600, 128), color=BLUE, title="THE STORY - FROM " + scn.raw["reveal_date"].upper())
+        text_wrap(s, scn.raw["reveal_text"], fr.x + 14, fr.y + 16, fr.w - 28, 12, WHITE, line_h=16)
+        # macro path
+        fr2 = frame(s, (24, 240, 600, 162), color=BLUE, title="HOW THE MACRO MOVED (start of each quarter -> year-end)")
+        keys = [("BoC rate %", "rate", "{:.2f}"), ("10Y GoC %", "y10", "{:.2f}"), ("CPI y/y %", "cpi", "{:.1f}"),
+                ("Oil US$", "oil", "{:.0f}"), ("CAD/USD", "cad", "{:.2f}")]
+        heads = ["START"] + [q.split()[0] for q in scn.raw["quarters"][1:]] + ["END"]
+        for j, h in enumerate(heads):
+            text(s, h, fr2.x + 220 + j * 74, fr2.y + 14, 10, CYAN, "right", False)
+        for i, (lbl, k, f) in enumerate(keys):
+            y = fr2.y + 32 + i * 21
+            text(s, lbl, fr2.x + 14, y, 12, WHITE, shadow=False)
+            for j in range(5):
+                text(s, f.format(scn.macro[j][k]), fr2.x + 220 + j * 74, y, 12, WHITE if j in (0, 4) else GREY, "right", False)
+        y = fr2.y + 32 + 5 * 21
+        text(s, "S&P/TSX (cum.)", fr2.x + 14, y, 12, YELLOW, shadow=False)
+        text(s, "0%", fr2.x + 220, y, 12, GREY, "right", False)
+        for j in range(4):
+            v = self.tsx_q[j]
+            text(s, "{:+.0f}%".format(100 * v), fr2.x + 220 + (j + 1) * 74, y, 12, GREEN if v >= 0 else RED, "right", False)
+        # headlines by quarter
+        fr3 = frame(s, (24, 412, 600, 216), color=DGREY, fill=BLACK, title="WHAT THE NEWS SAID, QUARTER BY QUARTER")
+        y = fr3.y + 16
+        for q in range(4):
+            text(s, scn.raw["quarters"][q], fr3.x + 14, y, 12, GOLD, shadow=False)
+            heads_q = scn.news[q + 1][:2]
+            for h in heads_q:
+                text(s, fit("- " + h, 11, fr3.w - 120), fr3.x + 96, y, 11, WHITE, shadow=False)
+                y += 16
+            y += 4
+        # sector returns with your weights
+        fr4 = frame(s, (636, 102, 364, 526), color=PINK, title="SECTOR RETURNS THAT YEAR", title_color=PINK)
+        text(s, "YOUR WT", fr4.x + 150, fr4.y + 14, 10, CYAN, "right", False)
+        text(s, "TSX WT", fr4.x + 206, fr4.y + 14, 10, CYAN, "right", False)
+        text(s, "RETURN", fr4.right - 14, fr4.y + 14, 10, CYAN, "right", False)
+        mx = max(0.05, max(abs(v) for v in self.sect.values()))
+        for i, sec in enumerate(sorted(SECTORS, key=lambda k: -self.sect[k])):
+            y = fr4.y + 36 + i * 40
+            ow = self.wsect[sec] - scn.bench_w[sec]
+            text(s, fit(sec, 12, 110), fr4.x + 14, y, 12, SECTOR_COLOR.get(sec, WHITE), shadow=False)
+            text(s, "{:.0f}%".format(100 * self.wsect[sec]), fr4.x + 150, y, 12, (GREEN if ow > 0.02 else (RED if ow < -0.02 else WHITE)), "right", False)
+            text(s, "{:.0f}%".format(100 * scn.bench_w[sec]), fr4.x + 206, y, 12, GREY, "right", False)
+            v = self.sect[sec]
+            text(s, "{:+.0f}%".format(100 * v), fr4.right - 14, y, 12, GREEN if v >= self.tsx_ret else RED, "right", False)
+            wpx = int(120 * abs(v) / mx)
+            cx = fr4.x + 220
+            pygame.draw.rect(s, GREEN if v >= self.tsx_ret else RED, (cx, y + 18, wpx, 6) if v >= 0 else (cx + 120 - wpx, y + 18, wpx, 6))
+        text(s, "Green weight = you were overweight vs the TSX", fr4.x + 14, fr4.bottom - 24, 10, GREY, shadow=False)
+        br = (W - 314, 636, 290, 44)
+        button(s, br, "SEE MY RESULTS >", self.hot(br), size=14)
+        self.add_btn(br, self.go)
 
 
 class PAResultState(State):
     track = PA_TRACK
 
-    def __init__(self, g, pa, shock):
+    def __init__(self, g, pa):
         super().__init__(g)
-        self.pa, scn, self.shock = pa, pa.scn, shock
+        self.pa, scn = pa, pa.scn
         self.stage = "RESULTS"
+        self.page = 0
         stocks = pa.stocks
         self.pf = {"YOU": pa.weights()}
         self.pf.update(pa.port)
@@ -9448,16 +10376,19 @@ class PAResultState(State):
         beat_sh = sum(1 for k in comp if me["sharpe"] > self.stats[k]["sharpe"])
         beat_r = sum(1 for k in comp if me["ret"] > self.stats[k]["ret"])
         errs = pa.checks(pa.weights())
-        div = 20 * min(1.0, me["effn"] / 12) * (1.0 if me["maxsect"] <= 0.30 else 0.7)
-        res = 10.0 if shock.loss >= shock.loss_ew - 1e-9 else max(0.0, 10 * (1 - (shock.loss_ew - shock.loss) / 0.03))
-        self.rows = [("Risk-adjusted return (Sharpe)", 30 * beat_sh / len(comp), 30), ("Diversification", div, 20),
-                     ("Investment return", 20 * beat_r / len(comp), 20), ("Constraints met", max(0, 10 - 5 * len(errs)), 10),
-                     ("Shock resilience vs equal weight", res, 10), ("Shock estimate", 10 if shock.chosen == shock.ans else 0, 10)]
+        div = 25 * min(1.0, me["effn"] / 12) * (1.0 if me["maxsect"] <= 0.30 else 0.7)
+        self.rows = [("Risk-adjusted return (Sharpe)", 35 * beat_sh / len(comp), 35), ("Diversification", div, 25),
+                     ("Investment return", 25 * beat_r / len(comp), 25), ("Constraints met", max(0, 15 - 7.5 * len(errs)), 15)]
         self.score = sum(r[1] for r in self.rows)
         self.errs = errs
+        self.attr = brinson_single(stocks, pa.weights(), scn)
+        # report against the actual S&P/TSX and the portfolio's net return; costs and the index-vs-sector-model gap go to 'other'
+        self.attr["port_ret"], self.attr["bench_ret"] = me["ret"], self.tsx["ret"]
+        self.attr["active"] = me["ret"] - self.tsx["ret"]
+        self.attr["other"] = self.attr["active"] - self.attr["alloc"] - self.attr["sel"] - self.attr["inter"]
+        self.attr["model"] = "Brinson-Hood-Beebower, one period (buy and hold)"
         g.record("pa", self.score, scenario=scn.raw["id"], approach=pa.approach, ret=round(me["ret"], 4), sharpe=round(me["sharpe"], 3),
-                 shock_loss=round(shock.loss, 4), shock_right=shock.chosen == shock.ans,
-                 **{"ret_" + k.lower(): round(self.stats[k]["ret"], 4) for k in ("EQUAL", "MINVAR", "MAXSHARPE")})
+                 attr=attr_record(self.attr), **{"ret_" + k.lower(): round(self.stats[k]["ret"], 4) for k in ("EQUAL", "MINVAR", "MAXSHARPE")})
         L = ["PORTFOLIO ARCHITECT REPORT - {}".format(g.name), "Scenario: {} ({})".format(scn.raw["reveal_title"], scn.raw["reveal_date"]),
              "Approach: " + PA_LABEL[pa.approach], "Data: " + DATA_SOURCE, ""]
         for k in ["YOU", "EQUAL", "MINVAR", "MAXSHARPE"]:
@@ -9465,14 +10396,24 @@ class PAResultState(State):
             L.append("{:<10} return {:+.1f}%  vol {:.1f}%  Sharpe {:.2f}  maxDD {:.1f}%  effective N {:.1f}  max sector {:.0f}%".format(
                 k, 100 * st["ret"], 100 * st["vol"], st["sharpe"], 100 * st["mdd"], st["effn"], 100 * st["maxsect"]))
         L += ["TSX return {:+.1f}%".format(100 * self.tsx["ret"]),
-              "Shock: {} -20% -> your loss {:.1f}% (equal weight {:.1f}%), estimate {}".format(
-                  shock.sec, 100 * shock.loss, 100 * shock.loss_ew, "correct" if shock.chosen == shock.ans else "wrong"),
               "Weights: " + ", ".join("{} {:.1f}%".format(st.ticker, 100 * w) for st, w in zip(stocks, pa.weights())),
-              "Score {:.0f}/100".format(self.score)]
+              "Score {:.0f}/100 = " .format(self.score) + ", ".join("{} {:.0f}/{}".format(a, b, c) for a, b, c in self.rows),
+              "", "WHAT HAPPENED: " + scn.raw["reveal_text"]] + attr_lines(self.attr)
         self.path = g.save_report("architect", L)
 
     def enter(self):
         self.g.sfx.play("fanfare")
+
+    def flip(self):
+        self.page = 1 - self.page
+        self.stage = PA_TRACK[2 + self.page]
+        self.g.sfx.play("page")
+
+    def event(self, e):
+        if super().event(e):
+            return
+        if e.type == pygame.KEYDOWN and e.key in (pygame.K_TAB, pygame.K_RIGHT, pygame.K_LEFT):
+            self.flip()
 
     def draw(self, s):
         self.begin_draw()
@@ -9480,7 +10421,22 @@ class PAResultState(State):
         self.draw_track(s, "PORTFOLIO ARCHITECT")
         self.home_btn(s)
         scn = self.pa.scn
-        text_outline(s, "{}  -  {}".format(scn.raw["reveal_date"], scn.raw["reveal_title"]), W // 2, 58, 20, YELLOW, px=2)
+        if self.page == 1:
+            text_outline(s, "PERFORMANCE ATTRIBUTION (BRINSON)", W // 2, 58, 20, YELLOW, px=2)
+            draw_brinson(s, self.attr, top=86)
+        else:
+            self.draw_results(s, scn)
+        b0 = (24, 640, 240, 40)
+        button(s, b0, "ATTRIBUTION >" if self.page == 0 else "< RESULTS", self.hot(b0), color=BLUE, size=13)
+        self.add_btn(b0, self.flip, sound=None)
+        b1, b2 = (W // 2 - 110, 640, 220, 40), (W - 244, 640, 220, 40)
+        button(s, b1, "NEW UNIVERSE", self.hot(b1), color=(150, 60, 200), size=13)
+        button(s, b2, "BACK TO ARCADE", self.hot(b2), size=13)
+        self.add_btn(b1, lambda: self.g.launch("pa"))
+        self.add_btn(b2, self.g.to_hub)
+
+    def draw_results(self, s, scn):
+        text_outline(s, "{}  -  {}".format(scn.raw["reveal_date"], scn.raw["reveal_title"]), W // 2, 58, 19, YELLOW, px=2)
         fr = frame(s, (24, 96, 640, 300), color=BLUE, title="ONE YEAR LATER (net of 0.1% trading costs)")
         cols = [("", 186, "l"), ("RETURN", 76, "r"), ("VOL", 64, "r"), ("SHARPE", 72, "r"), ("MAX DD", 74, "r"), ("EFF. N", 62, "r"), ("MAX SECT", 76, "r")]
         order = [("YOU (" + PA_LABEL[self.pa.approach] + ")", "YOU"), ("EQUAL WEIGHT", "EQUAL"), ("MIN VARIANCE", "MINVAR"),
@@ -9498,27 +10454,24 @@ class PAResultState(State):
             self.stats["YOU"]["freq"]), fr.x + 16, fr.bottom - 36, fr.w - 32, 11, GREY, line_h=14)
         fr2 = frame(s, (680, 96, 320, 300), color=PINK, title="SCORECARD", title_color=PINK)
         for i, (lbl, pts, mx) in enumerate(self.rows):
-            y = fr2.y + 18 + i * 40
+            y = fr2.y + 22 + i * 52
             text(s, fit(lbl, 12, 230), fr2.x + 14, y, 12, WHITE, shadow=False)
-            bar(s, (fr2.x + 14, y + 18, 220, 9), pts / mx, GREEN if pts >= 0.7 * mx else (GOLD if pts > 0 else RED))
-            text(s, "{:.0f}/{}".format(pts, mx), fr2.right - 14, y + 12, 13, WHITE, "right", False)
+            bar(s, (fr2.x + 14, y + 20, 220, 10), pts / mx, GREEN if pts >= 0.7 * mx else (GOLD if pts > 0 else RED))
+            text(s, "{:.0f}/{}".format(pts, mx), fr2.right - 14, y + 14, 13, WHITE, "right", False)
         gr, title = grade_for(self.score)
-        text(s, "TOTAL {:.0f}/100 ({})".format(self.score, gr), fr2.x + 14, fr2.bottom - 32, 15, YELLOW)
-        fr3 = frame(s, (24, 410, 976, 214), color=DGREY, fill=BLACK, title="AFTER THE FACT: THE MAXIMUM-SHARPE PORTFOLIO")
+        text(s, "TOTAL {:.0f}/100 ({})".format(self.score, gr), fr2.x + 14, fr2.bottom - 34, 15, YELLOW)
+        fr3 = frame(s, (24, 408, 976, 220), color=DGREY, fill=BLACK, title="AFTER THE FACT: THE MAXIMUM-SHARPE PORTFOLIO")
         ms = self.pf["MAXSHARPE"]
         top = sorted(range(len(ms)), key=lambda i: -ms[i])[:5]
         text(s, fit("It held: " + ", ".join("{} {:.1f}%".format(self.pa.stocks[i].name, 100 * ms[i]) for i in top if ms[i] > 0.001), 13, fr3.w - 32),
              fr3.x + 16, fr3.y + 18, 13, CYAN, shadow=False)
+        a = self.attr
         text_wrap(s, "The maximum-Sharpe portfolio is built from EXPECTED returns, so it leans hard on a forecast and piles into the names that "
                      "look best on paper - estimation error at work. Minimum variance needs only the risk estimates, and equal weight needs "
-                     "no estimates at all, which is why it is so hard to beat out of sample. Shock: your loss {:.1f}% vs equal weight {:.1f}%.".format(
-                         100 * self.shock.loss, 100 * self.shock.loss_ew) + ("  Constraint issues: " + "; ".join(self.errs) if self.errs else ""),
+                     "no estimates at all, which is why it is so hard to beat out of sample. Your result vs the TSX: allocation {:+.1f} pts, "
+                     "selection {:+.1f} pts, interaction {:+.1f} pts (see ATTRIBUTION).".format(100 * a["alloc"], 100 * a["sel"], 100 * a["inter"])
+                  + ("  Constraint issues: " + "; ".join(self.errs) if self.errs else ""),
                   fr3.x + 16, fr3.y + 44, fr3.w - 32, 13, WHITE, line_h=19)
-        b1, b2 = (W // 2 - 240, 636, 220, 46), (W // 2 + 20, 636, 220, 46)
-        button(s, b1, "NEW UNIVERSE", self.hot(b1), color=(150, 60, 200), size=13)
-        button(s, b2, "BACK TO ARCADE", self.hot(b2), size=14)
-        self.add_btn(b1, lambda: self.g.launch("pa"))
-        self.add_btn(b2, self.g.to_hub)
 
 
 # ====================================================================================================
@@ -9981,6 +10934,20 @@ TM_ENV = {"gfc": (2, "Growth had stalled (GDP -0.3%) while oil hit a record and 
                            "signalled hikes. Late-cycle tilts favour energy and materials; long-duration tech suffers."),
           "oil2014": (1, "Steady growth, inflation near 2%, unemployment edging down and stable rates: mid-cycle expansion. Mid-cycle favours "
                          "tech and industrials; nobody yet knew oil was about to collapse.")}
+TM_ENV.update({
+    "euro2011": (1, "Growth positive but slowing, inflation near 3%, unemployment still elevated after the recession and the BoC on hold "
+                    "at 1%: a mid-cycle expansion losing steam. A shock at this stage (here Europe's debt crisis) hurts cyclicals and "
+                    "rewards quality, yield and defensives."),
+    "oil2016": (0, "Canada had just had a mild commodity-led recession, the BoC had cut to 0.50%, the loonie was very weak and "
+                   "unemployment had risen: the classic setup for an early recovery, when beaten-down cyclicals, materials and "
+                   "financials lead."),
+    "selloff2018": (2, "Unemployment at a 40-year low, inflation at target, the BoC and the Fed both raising rates and a long bull "
+                       "market: late cycle. Late cycle punishes high-beta cyclicals when growth fears hit, as they did in the fourth "
+                       "quarter."),
+    "rates2023": (2, "Inflation near 7%, the fastest rate hikes in decades, short rates above long rates (an inverted curve) and slowing "
+                     "growth: late cycle with recession risk. Defensives usually hold up, but long-duration growth can rally hard "
+                     "once markets start to expect rate cuts."),
+})
 
 
 class TMEnvState(State):
@@ -10776,7 +11743,7 @@ HOWTO = {
             "Choose one for a mystery period, plus the number of stocks and buy-and-hold or quarterly rebalancing.",
             "See the universe ranked by your factor and the stocks it selects.",
             "Results: every strategy over the same year (return, volatility, Sharpe, drawdown, turnover, costs), then the same "
-            "strategies in all four historical periods."],
+            "strategies in all eight historical periods, plus a price-only test of every year since 2008."],
            "Where your strategy ranks by Sharpe ratio among the 8 strategies: 1st = 100, last = 0."),
     "tl": ("THESIS LAB", "STOCK SELECTION",
            "Write a complete investment thesis on a real company with only the information available at the time.",
@@ -10818,11 +11785,14 @@ HOWTO = {
     "pa": ("PORTFOLIO ARCHITECT", "PORTFOLIO MANAGEMENT",
            "Turn a list of stocks into a portfolio: weights, diversification and constraints.",
            "One decision at one point in time - HOW MUCH of each stock. No trading afterwards.",
-           ["Up to 18 stocks, $1,000,000, a 7.5% cap per stock, long-only and fully invested.",
-            "Set weights yourself, or use equal weight or minimum variance as a starting point.",
-            "MANDATORY MARKET SHOCK: your largest sector falls 20% overnight - estimate your loss first.",
-            "Then see one year of results vs equal weight, minimum variance and the maximum-Sharpe portfolio."],
-           "Sharpe 30, diversification 20, return 20, constraints 10, shock resilience 10, shock estimate 10."),
+           ["16 stocks, $1,000,000, a 7.5% cap per stock, long-only and fully invested. Date hidden.",
+            "Read the macro strip (rates, inflation, growth, oil, CAD, metals) and each company's numbers: size, P/E, "
+            "dividend, revenue growth, EBITDA margin, past return, volatility, beta. Hover a row for its story.",
+            "Set weights yourself, or start from equal weight or minimum variance.",
+            "WHAT HAPPENED: the year's story, how rates, inflation, oil and the TSX moved, and every sector's return.",
+            "Results vs equal weight, minimum variance and the maximum-Sharpe portfolio - then a Brinson attribution: "
+            "how much came from sector allocation, stock selection and their interaction."],
+           "Sharpe 35, diversification 25, return 25, constraints 15."),
     "pm": ("PORTFOLIO MANAGER", "PORTFOLIO MANAGEMENT",
            "Manage a portfolio through a year of news: when to add, trim, hold or sell - and when to do nothing.",
            "Decisions OVER TIME and your behaviour (chasing, panic-selling, holding losers). Risk Manager is a one-off repair job.",
@@ -11193,6 +12163,1342 @@ class Game:
             if self.sfx.muted:
                 text(self.screen, "MUTED (F2)", 8, H - 18, 11, GREY, shadow=False)
             pygame.display.flip()
+
+
+# ---------------------------------------------------------------- EMBEDDED FONT DATA (Atkinson Hyperlegible, OFL 1.1)
+ATKINSON_REGULAR_B64 = (
+    "AAEAAAASAQAABAAgRFNJRwAAAAEAANREAAAACEdERUYmIiVoAACtoAAAAPhHUE9TBhS8lAAArpgAACDKR1NVQs2+72cAAM9kAAAE3k9TLzKBnC"
+    "DAAAABqAAAAGBjbWFwMF4gUgAAB8wAAAOOY3Z0IBXBCrQAABooAAAAbGZwZ21iLv99AAALXAAADgxnYXNwAAAAEAAArZgAAAAIZ2x5ZhpHbHEA"
+    "AB14AACEOGhlYWQdEfmxAAABLAAAADZoaGVhCIkENgAAAWQAAAAkaG10eMbdPbEAAAIIAAAFwmxvY2GjLsNGAAAalAAAAuRtYXhwAssPEgAAAY"
+    "gAAAAgbmFtZXEwlLkAAKGwAAAEpnBvc3S6e2pLAACmWAAAB0BwcmVwWrHfOwAAGWgAAAC9AAEAAAABAYk7pItRXw889QAPA+gAAAAA3G3PNQAA"
+    "AADcsOWS/8b/BgUKA3gAAAAGAAIAAAAAAAAAAQAAA7b+3gAABTD/xv63BQoAAQAAAAAAAAAAAAAAAAAAAXAAAQAAAXEAWAAHAFQABAACACoAVw"
+    "CNAAAAlQ4MAAIAAQAEAhYBkAAFAAACigK7AAAAjAKKArsAAAHfADEBAgAAAAAAAAAAAAAAAIAAAO8AACBLAAAAAAAAAABOT05FAMAADSXKA7b+"
+    "3gAAA7YBIiAAAAMAAAAAAfACnAAAACAAAwIPADICWAAAAAAAAAEYAAABGAAAAogAPAGSACoCJQAiAj4AKgJmACYCRwA2AlYAPAH+AA8CZwA8Al"
+    "YAPAJyAAoCawBMApAAMgKhAEwCNwBMAiQATALGADICsgBMAZ4AQgH+AA8CcwBMAhsATAM0AEwCsQBMAtcAMgJZAEwC8QAyAmoATAJUACgCLgAK"
+    "ArIATAJNAAoDSAAKAm8ACgJTAAoCXwAsAg4AJgI2AEYB9AAmAjQAJgIbACYBNwAPAjAAJgIiAEYBFgAtAP7/xgHqAEYA7wBGA0kARgIiAEYCKA"
+    "AmAjYARgJAACYBVABGAdcAHwFEABQCGABEAbkAAAKOAAABzQAAAa0AAAHMACgBrQA1Aa0ANQGPADUA1gA1AP0ADwEHADUA6wA1AOsANQDrADUB"
+    "jgA1AY4ANQGOADUCHQAoAh0AKAG2ADUCuAA1BTAAJgFhADUBYQA1AkoADwFzADUCMgA1AloANQMeADUBfgA1AWAAKAJDADUBfgA1AX8ANQEMAD"
+    "UCGgBGAfwAJgDrADUBIwBJAQAANQF9ADkCMgA1AzoANQMsADUDZAA1AikAKAJaADUCKQAoAggAKAMMADIAzQAmAM0AJgE7AEwBeQAPATsAIQIo"
+    "ADUBjAAKAQwANQEZAEwBLQAoAo8AJgJSACgDnwAmAsEAJgCgACgBLAAyASwAIwGxAEQCWgA1AM0AJgFwACYAzQAmAXkADwE/ACYA6QBMAT8AIg"
+    "IrACgBGQBMAfQAJgJKAEYCRAA1AlMACgDpAEwCEgAfAakANQMeADUCCAAxAlUATAPmAAoBQQAZAcoANQJFADUCWgA1AkMANQJDADUCMQA1AksA"
+    "NQJaADUCVgAPAOsANQJGADUDBQA1Aq8AMgJuADUCRgA1AvcANQJJADUCTwAUAZ4ANQGzADUB4AApAyAAKQNQADUBwgA1Aj0AFADtAA8CKAAmAt"
+    "cAMgJAAEwDagAmAjcAJgI2AEYCEAA1AloANQQcADIDnwAmAnIACgJyAAoCcgAKAnIACgJyAAoCcgAKAnIACgIOACYCDgAmAg4AJgIOACYCDgAm"
+    "Ag4AJgIOACYCkAAyAfQAJgI3AEwCNwBMAjcATAI3AEwCGwAmAhsAJgIbACYCGwAmAZ4AQgGeAEIBngAtAZ4ALwEWABoBFgAtARb/5AEW/+YCsQ"
+    "BMAtcAMgLXADIC1wAyAtcAMgLXADICsgBMArIATAKyAEwCsgBMAlMACgIiAEYCKAAmAigAJgIoACYCKAAmAigAJgIYAEQCGABEAhgARAIYAEQB"
+    "rQAAAa0AAAJUACgB1wAfAlMACgJfACwBzAAoAsgAFAJ/ADgCfwBtAn8ATwJ/AFQCfwAzAn8AVgJ/AFECfwBZAn8ASAJ/AFECcgAKAg4AJgJyAA"
+    "oCDgAmAjcATAIbACYCNwBMAhsAJgI3AEwCGwAmAjcATAIbACYC1wAyAigAJgGeAEIBFv/8AZ4AQgEWACICkAAyAfQAJgKQADIB9AAmAlQAKAHX"
+    "AB8CsgBMAhgARAKyAEwCGABEArIATAIYAEQCsgBMAhgARAKxAEwCIgBGArEATAIiAEYCXwAsAcwAKAJfACwBzAAoAsYACgJFABQCxgAyAjAAJg"
+    "LGADICMAAmAjAAJgIbAEwA7wA3Ai4ACgDvAEYCGwBMAUQAFAKxAEwCIgBGAmoATAFUAEYCagBMAVQAJQLIABQCWwAmAqEATAI9ACYCcwBMAeoA"
+    "RgLGADICkAAyAfQAJgJUACgB1wAfAlQAKAIuAAoCLgAKAAAAAAAAAAAAAAAAAAAAAACMABQAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAKYAA8BnAAoAAAAAAAAAAAAAAAAAAAAAAEWAC0AAAAAAAAAAAIrAEYAAAAAAAAAAAAAAAAAAAAAAdcAHwFcACYBRAAU"
+    "AUQAFAFEABQAAAAAAAAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQDegAAAIYAgAAGAAYADQAgAC8AOQBAAFoAYAB6AH4AoACpALUAvgEHARMBGw"
+    "EjAScBKwEvATEBNwE+AUgBVQFbAWUBawFzAX4BkgIbAscC3QMEAwgDDAMoA5QDqQO8A8AgFCAaIB4gIiAmIDAgOiBEIHQgrCETISIhLiICIg8i"
+    "EiIVIhoiHiIrIkgiYCJlJcr//wAAAA0AIAAhADAAOgBBAFsAYQB7AKAAoQCqALYAvwEKARYBHgEmASoBLgExATYBOwFBAVABWAFeAWoBbgF4AZ"
+    "ICGALGAtgDAAMGAwoDJgOUA6kDvAPAIBMgGCAcICAgJiAwIDkgRCB0IKwhEyEiIS4iAiIPIhEiFSIZIh4iKyJIImAiZCXK////9f/jAFf/1QAA"
+    "/84AF//IAAz/ZP/qAAD/rAAAAAD/8wAAAAX/5//lADEADAAAAAAAAAAAAAD/sf+vAAD/BQAA/X0AAAAAAAAAAAAA/RP8+/yl/OngmeAx4DDgL+"
+    "As4CPgG+AS4OngsN+c34zfd96k3pnejd6L3ojehd5t3lHeOt432tMAAQAAAAAAAAAAAH4AAAAAAAAAAAAAAAAAfgAAAJIBIgAAATIAAAAAAAAA"
+    "AAAAATIBOAFGAVABVgAAAAABYAAAAWoAAAFuAXgBgAGEAYgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAHAAcQBrAGwAbQBuAG8AVwBYAFkBawBaAFsAXABdAF4AXwBgAWUAlADAAMEAvAC9AL4AvwCWAMoAzADNAM4AzwDUANUA1gDX"
+    "APgA3ADdAN4A3wDgAOEAuACzAOIA4wDkAOUA5gC0AJUAxADJAMUAxgDHAMgAtQDLANAA0QDSANMA2ADZANoA2wC2AOcA6ADpAOoA6wDsALkAsg"
+    "DtAO4A7wDwAPEAtwDyAMIAwwEDAQQBBQEGARUBFgEXARgBRQFGAUABQQE+AT8BBwEIAS0BLgEvATABRAExATIBMwE2ATUAsACxASMBJAE4ATkB"
+    "JQEmAQ8BEAC6ALsBOgE7ATwBPQEZARoBRwFIAPMA9AFKAW0BNAE3APUBJwEoASkBKgD2APcBSQFqAUsBbgBFAEYARwBIAKsAqgFeAUwBVQFvAW"
+    "MBTgFaAVgBaAFgAVEBVwFUAWYAALAALCCwAFVYRVkgIEu4AA5RS7AGU1pYsDQbsChZYGYgilVYsAIlYbkIAAgAY2MjYhshIbAAWbAAQyNEsgAB"
+    "AENgQi2wASywIGBmLbACLCMhIyEtsAMsIGSzAxQVAEJDsBNDIGBgQrECFENCsSUDQ7ACQ1R4ILAMI7ACQ0NhZLAEUHiyAgICQ2BCsCFlHCGwAk"
+    "NDsg4VAUIcILACQyNCshMBE0NgQiOwAFBYZVmyFgECQ2BCLbAELLADK7AVQ1gjISMhsBZDQyOwAFBYZVkbIGQgsMBQsAQmWrIoAQ1DRWNFsAZF"
+    "WCGwAyVZUltYISMhG4pYILBQUFghsEBZGyCwOFBYIbA4WVkgsQENQ0VjRWFksChQWCGxAQ1DRWNFILAwUFghsDBZGyCwwFBYIGYgiophILAKUF"
+    "hgGyCwIFBYIbAKYBsgsDZQWCGwNmAbYFlZWRuwAiWwDENjsABSWLAAS7AKUFghsAxDG0uwHlBYIbAeS2G4EABjsAxDY7gFAGJZWWRhWbABK1lZ"
+    "I7AAUFhlWVkgZLAWQyNCWS2wBSwgRSCwBCVhZCCwB0NQWLAHI0KwCCNCGyEhWbABYC2wBiwjISMhsAMrIGSxB2JCILAII0KwBkVYG7EBDUNFY7"
+    "EBDUOwA2BFY7AFKiEgsAhDIIogirABK7EwBSWwBCZRWGBQG2FSWVgjWSFZILBAU1iwASsbIbBAWSOwAFBYZVktsAcssAlDK7IAAgBDYEItsAgs"
+    "sAkjQiMgsAAjQmGwAmJmsAFjsAFgsAcqLbAJLCAgRSCwDkNjuAQAYiCwAFBYsEBgWWawAWNgRLABYC2wCiyyCQ4AQ0VCKiGyAAEAQ2BCLbALLL"
+    "AAQyNEsgABAENgQi2wDCwgIEUgsAErI7AAQ7AEJWAgRYojYSBkILAgUFghsAAbsDBQWLAgG7BAWVkjsABQWGVZsAMlI2FERLABYC2wDSwgIEUg"
+    "sAErI7AAQ7AEJWAgRYojYSBksCRQWLAAG7BAWSOwAFBYZVmwAyUjYUREsAFgLbAOLCCwACNCsw0MAANFUFghGyMhWSohLbAPLLECAkWwZGFELb"
+    "AQLLABYCAgsA9DSrAAUFggsA8jQlmwEENKsABSWCCwECNCWS2wESwgsBBiZrABYyC4BABjiiNhsBFDYCCKYCCwESNCIy2wEixLVFixBGREWSSw"
+    "DWUjeC2wEyxLUVhLU1ixBGREWRshWSSwE2UjeC2wFCyxABJDVVixEhJDsAFhQrARK1mwAEOwAiVCsQ8CJUKxEAIlQrABFiMgsAMlUFixAQBDYL"
+    "AEJUKKiiCKI2GwECohI7ABYSCKI2GwECohG7EBAENgsAIlQrACJWGwECohWbAPQ0ewEENHYLACYiCwAFBYsEBgWWawAWMgsA5DY7gEAGIgsABQ"
+    "WLBAYFlmsAFjYLEAABMjRLABQ7AAPrIBAQFDYEItsBUsALEAAkVUWLASI0IgRbAOI0KwDSOwA2BCIGC3GBgBABEAEwBCQkKKYCCwFCNCsAFhsR"
+    "QIK7CLKxsiWS2wFiyxABUrLbAXLLEBFSstsBgssQIVKy2wGSyxAxUrLbAaLLEEFSstsBsssQUVKy2wHCyxBhUrLbAdLLEHFSstsB4ssQgVKy2w"
+    "HyyxCRUrLbArLCMgsBBiZrABY7AGYEtUWCMgLrABXRshIVktsCwsIyCwEGJmsAFjsBZgS1RYIyAusAFxGyEhWS2wLSwjILAQYmawAWOwJmBLVF"
+    "gjIC6wAXIbISFZLbAgLACwDyuxAAJFVFiwEiNCIEWwDiNCsA0jsANgQiBgsAFhtRgYAQARAEJCimCxFAgrsIsrGyJZLbAhLLEAICstsCIssQEg"
+    "Ky2wIyyxAiArLbAkLLEDICstsCUssQQgKy2wJiyxBSArLbAnLLEGICstsCgssQcgKy2wKSyxCCArLbAqLLEJICstsC4sIDywAWAtsC8sIGCwGG"
+    "AgQyOwAWBDsAIlYbABYLAuKiEtsDAssC8rsC8qLbAxLCAgRyAgsA5DY7gEAGIgsABQWLBAYFlmsAFjYCNhOCMgilVYIEcgILAOQ2O4BABiILAA"
+    "UFiwQGBZZrABY2AjYTgbIVktsDIsALEAAkVUWLEOBkVCsAEWsDEqsQUBFUVYMFkbIlktsDMsALAPK7EAAkVUWLEOBkVCsAEWsDEqsQUBFUVYMF"
+    "kbIlktsDQsIDWwAWAtsDUsALEOBkVCsAFFY7gEAGIgsABQWLBAYFlmsAFjsAErsA5DY7gEAGIgsABQWLBAYFlmsAFjsAErsAAWtAAAAAAARD4j"
+    "OLE0ARUqIS2wNiwgPCBHILAOQ2O4BABiILAAUFiwQGBZZrABY2CwAENhOC2wNywuFzwtsDgsIDwgRyCwDkNjuAQAYiCwAFBYsEBgWWawAWNgsA"
+    "BDYbABQ2M4LbA5LLECABYlIC4gR7AAI0KwAiVJiopHI0cjYSBYYhshWbABI0KyOAEBFRQqLbA6LLAAFrAXI0KwBCWwBCVHI0cjYbEMAEKwC0Mr"
+    "ZYouIyAgPIo4LbA7LLAAFrAXI0KwBCWwBCUgLkcjRyNhILAGI0KxDABCsAtDKyCwYFBYILBAUVizBCAFIBuzBCYFGllCQiMgsApDIIojRyNHI2"
+    "EjRmCwBkOwAmIgsABQWLBAYFlmsAFjYCCwASsgiophILAEQ2BkI7AFQ2FkUFiwBENhG7AFQ2BZsAMlsAJiILAAUFiwQGBZZrABY2EjICCwBCYj"
+    "RmE4GyOwCkNGsAIlsApDRyNHI2FgILAGQ7ACYiCwAFBYsEBgWWawAWNgIyCwASsjsAZDYLABK7AFJWGwBSWwAmIgsABQWLBAYFlmsAFjsAQmYS"
+    "CwBCVgZCOwAyVgZFBYIRsjIVkjICCwBCYjRmE4WS2wPCywABawFyNCICAgsAUmIC5HI0cjYSM8OC2wPSywABawFyNCILAKI0IgICBGI0ewASsj"
+    "YTgtsD4ssAAWsBcjQrADJbACJUcjRyNhsABUWC4gPCMhG7ACJbACJUcjRyNhILAFJbAEJUcjRyNhsAYlsAUlSbACJWG5CAAIAGNjIyBYYhshWW"
+    "O4BABiILAAUFiwQGBZZrABY2AjLiMgIDyKOCMhWS2wPyywABawFyNCILAKQyAuRyNHI2EgYLAgYGawAmIgsABQWLBAYFlmsAFjIyAgPIo4LbBA"
+    "LCMgLkawAiVGsBdDWFAbUllYIDxZLrEwARQrLbBBLCMgLkawAiVGsBdDWFIbUFlYIDxZLrEwARQrLbBCLCMgLkawAiVGsBdDWFAbUllYIDxZIy"
+    "AuRrACJUawF0NYUhtQWVggPFkusTABFCstsEMssDorIyAuRrACJUawF0NYUBtSWVggPFkusTABFCstsEQssDsriiAgPLAGI0KKOCMgLkawAiVG"
+    "sBdDWFAbUllYIDxZLrEwARQrsAZDLrAwKy2wRSywABawBCWwBCYgICBGI0dhsAwjQi5HI0cjYbALQysjIDwgLiM4sTABFCstsEYssQoEJUKwAB"
+    "awBCWwBCUgLkcjRyNhILAGI0KxDABCsAtDKyCwYFBYILBAUVizBCAFIBuzBCYFGllCQiMgR7AGQ7ACYiCwAFBYsEBgWWawAWNgILABKyCKimEg"
+    "sARDYGQjsAVDYWRQWLAEQ2EbsAVDYFmwAyWwAmIgsABQWLBAYFlmsAFjYbACJUZhOCMgPCM4GyEgIEYjR7ABKyNhOCFZsTABFCstsEcssQA6Ky"
+    "6xMAEUKy2wSCyxADsrISMgIDywBiNCIzixMAEUK7AGQy6wMCstsEkssAAVIEewACNCsgABARUUEy6wNiotsEossAAVIEewACNCsgABARUUEy6w"
+    "NiotsEsssQABFBOwNyotsEwssDkqLbBNLLAAFkUjIC4gRoojYTixMAEUKy2wTiywCiNCsE0rLbBPLLIAAEYrLbBQLLIAAUYrLbBRLLIBAEYrLb"
+    "BSLLIBAUYrLbBTLLIAAEcrLbBULLIAAUcrLbBVLLIBAEcrLbBWLLIBAUcrLbBXLLMAAABDKy2wWCyzAAEAQystsFksswEAAEMrLbBaLLMBAQBD"
+    "Ky2wWyyzAAABQystsFwsswABAUMrLbBdLLMBAAFDKy2wXiyzAQEBQystsF8ssgAARSstsGAssgABRSstsGEssgEARSstsGIssgEBRSstsGMssg"
+    "AASCstsGQssgABSCstsGUssgEASCstsGYssgEBSCstsGcsswAAAEQrLbBoLLMAAQBEKy2waSyzAQAARCstsGosswEBAEQrLbBrLLMAAAFEKy2w"
+    "bCyzAAEBRCstsG0sswEAAUQrLbBuLLMBAQFEKy2wbyyxADwrLrEwARQrLbBwLLEAPCuwQCstsHEssQA8K7BBKy2wciywABaxADwrsEIrLbBzLL"
+    "EBPCuwQCstsHQssQE8K7BBKy2wdSywABaxATwrsEIrLbB2LLEAPSsusTABFCstsHcssQA9K7BAKy2weCyxAD0rsEErLbB5LLEAPSuwQistsHos"
+    "sQE9K7BAKy2weyyxAT0rsEErLbB8LLEBPSuwQistsH0ssQA+Ky6xMAEUKy2wfiyxAD4rsEArLbB/LLEAPiuwQSstsIAssQA+K7BCKy2wgSyxAT"
+    "4rsEArLbCCLLEBPiuwQSstsIMssQE+K7BCKy2whCyxAD8rLrEwARQrLbCFLLEAPyuwQCstsIYssQA/K7BBKy2whyyxAD8rsEIrLbCILLEBPyuw"
+    "QCstsIkssQE/K7BBKy2wiiyxAT8rsEIrLbCLLLILAANFUFiwBhuyBAIDRVgjIRshWVlCK7AIZbADJFB4sQUBFUVYMFktAEu4AMhSWLEBAY5ZsA"
+    "G5CAAIAGNwsQAHQrQAKxsDACqxAAdCtzAEIAgSBwMKKrEAB0K3NAIoBhkFAwoqsQAKQrwMQAhABMAAAwALKrEADUK8AEAAQABAAAMACyq5AAMA"
+    "AESxJAGIUViwQIhYuQADAGREsSgBiFFYuAgAiFi5AAMAAERZG7EnAYhRWLoIgAABBECIY1RYuQADAABEWVlZWVm3MgIiBhQFAw4quAH/hbAEjb"
+    "ECAESzBWQGAEREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAYABgAGAKoAAAB8AAA/14CqAAAAfAAAP9eAFoAWgBKAEoC"
+    "nAAAApwB8AAA/18CqP/0AssB+P/0/18AGAAYABgAGAMSAZMDEgGNAAAARABEAEQARABEAI4AtAD2AVwBkAHqAkoCbgLeAzgDZgO8BAQEQARuBJ"
+    "gFCgU2BWAFkgXABd4GDAY0BnwGuAcSB1gHvAfeCA4IMghiCJAIuAjkCVQJugoCCmwKwAsKC4oLwgwODGYMkgy6DRwNZA2wDhQOqg7oD0QPfg/K"
+    "D+4QHhBIEHwQqBDSEPwRMBFaEaAR7hIYEkISbhK0EvYTOhNkE5wTyBQWFPIVFBU2FVIVshXmFggWmBa4FwAXOBd2F9YYCBhcGJAYthkiGUgZih"
+    "m+GiIakhtSG2gblBuoHAgcwBz+HUAdZB2AHaQdzB3sHhYeTB5yHsgfQB/oIH4gmCC+IOQhECE4IWQhgCGkIcAiEiIsInoiwCMII1Yj1CRIJIok"
+    "tCVEJYQmDiaaJxInVifSKCwolCkGKTQpYil8KbIpzinoKg4qPCqqKv4rWCu+K+IsCCw+LHwsxiziLP4tRi2eLc4uBi52LuAvHi/KMDowiDCkMR"
+    "oxsDI4MkQyVjJoMnoyhjKSMqQysDK8Msgy1DLgMuwy+DMEMxAzHDMoMzQzRjNSM14zajN2M4IzjjOaM6wzuDPEM9Az3DPuM/o0BjQSNCQ0NjRC"
+    "NE40WjRsNHg0hDSQNJw0qDS0NMA0zDTYNOQ08DT8NQg1GjUmNTg1SjVWNaI1qjXqNfI1+jYCNgo2EjYaNiI2KjY8Nkg2VDZgNnI2fjaQNpw2qD"
+    "c2N0g3VDdmN3I3hDeQN5w3qDe0N8A30jfeN+o39jgIOBQ4JjgyOEQ4UDhcOMw42DjkOPY5AjkOORo5LDk4OXo5wjnUOeA58jn+OhI6HjoqOjw6"
+    "TjpgOnI6fjqKOpY6ojq0OsA6yDtIO1o7bDt4O4Q7kDuiO647ujvGO9I73jvqPBw8Rjx6PIg8uDziPRI9ID2MPbQ92D4GPkY+VD5+Pow+/D8uP1"
+    "g/fj+8P8o/6EAIQBZAgkDQQSRBakF4QYRBoEGsQbhBxEIOQhwABQAyAAAB3QK8AAMABgAJAAwADwA2QDMPDAsKCQgHBwMCAUwAAAACAwACZwAD"
+    "AQEDVwADAwFfBAEBAwFPAAAODQYFAAMAAxEFBhcrMxEhEQMTIQERAwMTAxMhAzIBq9a6/o0Be7XNtLQIAXK5Arz9RAFzATX9hwJd/tL+0wEtAS"
+    "z9iwE0AAAAAAMAPP/0AkwCqAALABMAHAA1QDIXFhMDAwIBTAACAgFhAAEBKE0FAQMDAGEEAQAAKQBOFRQBABQcFRwSEAcFAAsBCwYIFisFIiY1"
+    "NDYzMhYVFAY3NjU0JiMiBxMyNwEGBhUUFgFEgYeHgYGHhxsRVVhBKmtFKv74CgpVDLOop7Kyp6izyjxVg4wo/ggtAXsfTCyDjgABACoAAAEwAp"
+    "wACQAjQCAAAQAAAwEAZwACAiJNBAEDAyMDTgAAAAkACRMREQUIGSszESM1MjY2NzMR3LIwUz0OOAH4Qw4qKf1kAAAAAQAiAAACAwKoABoAMEAt"
+    "DAsCAgABAQMCAkwAAAABYQABAShNAAICA18EAQMDIwNOAAAAGgAaGCUnBQgZKzM1PgI1NCYjIgYHJzY2MzIWFhUUDgIHIRUidqdZQjsvUQxUEn"
+    "hYPl83OGJ+RgFwS1eSfzs0QDM9GElVKU44Om9pZzNNAAAAAQAq//QCAgKoAC4AREBBHh0CAwQoAQIDBQQCAQIDTAADAAIBAwJpAAQEBWEABQUo"
+    "TQABAQBhBgEAACkATgEAIiAbGRMSEQ8JBwAuAS4HCBYrBSImJic3FhYzMjY1NC4DIzUyPgI1NCYjIgYHJzY2MzIWFhUUBgcWFhUUBgYBEENfOA"
+    "xTC0lAQlUgMjkzEBxBOyVNNT1IClISdVw6Yjw4NUs1RG4MLEotGDRBQz4mMRoMAkwGFS0nNjc+MhhHVyFLPjNSFhdbNUNZLAAAAgAmAAACQAKc"
+    "AAoADQAzQDANAQIBAUwDAQIBSwUBAgMBAAQCAGcAAQEiTQYBBAQjBE4AAAwLAAoAChEREhEHCBorITUhNQEzETMVIxUlMxEBcv60AUtVenr+u/"
+    "GlTwGo/lhPpfQBNQABADb/9AIJApwAIwBBQD4ZAQIFFBMFBAQBAgJMAAUAAgEFAmkABAQDXwADAyJNAAEBAGEGAQAAKQBOAQAdGxgXFhURDwkH"
+    "ACMBIwcIFisFIiYmJzcWFjMyNjY1NCYmIyIGBycTIRUhBzY2MzIWFhUUBgYBHENeOA1SDEdBKEQpLUUkNEILUikBf/7FFxpNKTtjPUNsDCxKLR"
+    "g3PiZIMzhGITEZGAFUUbsaGDZmSkxoNAAAAAACADz/9AIaAqgAHAAoAERAQQwLAgMCEgEEBQJMAAMABQQDBWkAAgIBYQABAShNBwEEBABhBgEA"
+    "ACkATh4dAQAkIh0oHigWFBAOCQcAHAEcCAgWKwUiJjU0PgIzMhYXByYmIyIGBzY2MzIWFhUUBgYnMjY1NCYjIgYVFBYBL312Gz1kSUpcFlUPOi"
+    "hOUwMXVkM+YTg6aUhCT09CQ09PDKiaR4RpPj4tGR0hjnQnNjpmQz5pP0dXRUVXV0VFVwAAAAABAA8AAAHcApwABgAkQCEFAQABSwAAAAFfAAEB"
+    "Ik0DAQICIwJOAAAABgAGEREECBgrMwEhNSEVAV0BIv6QAc3+6gJLUVH9tQADADz/9AIrAqgAGwAnADMARUBCFQcCBQIBTAcBAgAFBAIFaQADAw"
+    "FhAAEBKE0IAQQEAGEGAQAAKQBOKSgdHAEALy0oMykzIyEcJx0nDw0AGwEbCQgWKwUiJiY1NDY3JiY1NDY2MzIWFhUUBgcWFhUUBgYDMjY1NCYj"
+    "IgYVFBYTMjY1NCYjIgYVFBYBM0VwQkQ3Gh8xUjIzUjEfGjhDQnBGLD8/LCw/PyxIVVVIR1VVDC9ZQEFbFhlEKDJSMTFSMihEGRZbQUBZLwGTPy"
+    "4sPj4sLj/+t0Q6O0ZGOzpEAAAAAAIAPAAAAhoCpwAaACoANkAzBQEAAwFMBgEDAAACAwBpAAQEAWEAAQEoTQUBAgIjAk4cGwAAJCIbKhwqABoA"
+    "GiYmBwgYKzMwPgI3BiMiJiY1NDY2MzIWFhUUBw4DBwMyNjY1NCYmIyIGBhUUFhbVGyswFRkcQW1BQG1CRWw+EgUkN0UmEitGKipGKypGKSlGJj"
+    "5JIgZBbUJCbEBBbUIuLQxFYnE4AR8qRioqRikpRioqRioAAAIACgAAAmgCnQAHAAoALEApCgEEAAFMAAQAAgEEAmgAAAAiTQUDAgEBIwFOAAAJ"
+    "CAAHAAcREREGCBkrMxMzEyMnIQc3MwMK+2n6ZDP+0DNQ9nsCnf1jkpLjAVsAAwBMAAACRQKcABAAGgAlADlANgkBBQIBTAACAAUEAgVnAAMDAF"
+    "8AAAAiTQAEBAFfBgEBASMBTgAAJSMdGxoYExEAEAAPIQcIFyszESEyFhYVFAYHFhYVFAYGIwMzMjY1NCYmIyMRMzI2NjU0JiYjI0wBDUlbKyQi"
+    "MjExYkm/uTMzFy0iucklMhoZMybIApwwSysoTh0aWTAwWDgBfkAmGjAf/gIiNR0dMyEAAAEAMv/0AmoCqAAdADFALhsaDAsEAwIBTAACAgFhAA"
+    "EBKE0AAwMAYQQBAAApAE4BABgWEA4JBwAdAR0FCBYrBSImJjU0NjYzMhYXByYmIyIGBhUUFhYzMjY3FwYGAWFfiEhNjF5UhyJSFllBO184NmE+"
+    "QVkXUiSMDFmcZmibVk5JHi05PHdXVHhAOC4eSk0AAAIATAAAAm8CnAAMABkAJ0AkAAMDAF8AAAAiTQACAgFfBAEBASMBTgAAGRcPDQAMAAshBQ"
+    "gXKzMRMzIeAhUUDgIjJzMyPgI1NC4CIyNMtlCFYjY2YoVQWFY0YU0tLU1hNFYCnCFMgV9ggU0hTxEzZ1VVZTMRAAAAAAEATAAAAhECnAALAC9A"
+    "LAACAAMEAgNnAAEBAF8AAAAiTQAEBAVfBgEFBSMFTgAAAAsACxERERERBwgbKzMRIRUhFSEVIRUhFUwBxf6ZAQn+9wFnApxRy1HeUQAAAQBMAA"
+    "AB/gKcAAkAKUAmAAIAAwQCA2cAAQEAXwAAACJNBQEEBCMETgAAAAkACREREREGCBorMxEhFSEVIRUhEUwBsv6sAVT+rAKcUctR/tEAAAAAAQAy"
+    "//QCggKoACUAckALDAsCBQIjAQMEAkxLsBVQWEAfAAUABAMFBGcAAgIBYQABAShNAAMDAGEGBwIAACkAThtAIwAFAAQDBQRnAAICAWEAAQEoTQ"
+    "AGBiNNAAMDAGEHAQAAKQBOWUAVAQAiISAfHh0YFhAOCQcAJQElCAgWKwUiJiY1NDY2MzIWFwcmJiMiBgYVFBYWMzI+AjU1IzUhESMnBgYBYGCH"
+    "R02MXlSHI1MWWUE7Xzg1Xz4hRjokwwEcNhkgbwxZnGZom1ZOSR4tOTx3V1R4QBAnRDQWUf6nVDMtAAAAAQBMAAACZgKcAAsAJ0AkAAEABAMBBG"
+    "cCAQAAIk0GBQIDAyMDTgAAAAsACxERERERBwgbKzMRMxEhETMRIxEhEUxeAV5eXv6iApz+5AEc/WQBL/7RAAAAAAEAQgAAAVwCnAALAClAJgMB"
+    "AQECXwACAiJNBAEAAAVfBgEFBSMFTgAAAAsACxERERERBwgbKzM1MxEjNSEVIxEzFUJeXgEaXl5KAghKSv34SgAAAAEAD//0AbICnAAQAChAJQ"
+    "QDAgECAUwAAgIiTQABAQBhAwEAACkATgEADQwIBgAQARAECBYrFyImJzcGFjMyNjY1ETMRFAbgXm4FVwJKMhs2I15wDGVkGUxJGEA8Acf+OG1z"
+    "AAABAEwAAAJpApwACwAmQCMKCQYDBAIAAUwBAQAAIk0EAwICAiMCTgAAAAsACxISEQUIGSszETMRATMDASMDBxVMXgEtdf8BHHPoZAKc/rABUP"
+    "7p/nsBQG7SAAAAAAEATAAAAhECnAAFAB9AHAAAACJNAAEBAmADAQICIwJOAAAABQAFEREECBgrMxEzESEVTF4BZwKc/bVRAAEATAAAAugCnAAM"
+    "ACdAJAsIAwMCAAFMAQEAACJNBQQDAwICIwJOAAAADAAMEhESEQYIGiszETMTEzMRIxEDIwMRTJyyspxewV3CApz93gIi/WQCOv3GAjr9xgAAAQ"
+    "BMAAACZQKcAAkAJEAhCAMCAgABTAEBAAAiTQQDAgICIwJOAAAACQAJERIRBQgZKzMRMwERMxEjARFMiwEwXor+zwKc/cgCOP1kAjv9xQACADL/"
+    "9AKlAqgADwAfAC1AKgADAwFhAAEBKE0FAQICAGEEAQAAKQBOERABABkXEB8RHwkHAA8BDwYIFisFIiYmNTQ2NjMyFhYVFAYGJzI2NjU0JiYjIg"
+    "YGFRQWFgFrYIxNTYxgYYxNTYxhPWM6OmM9PGM6OmMMWZ1lZZtZWZtlZZ1ZTz53V1Z3PT13Vld3PgACAEwAAQIzApwADAAXACtAKAADAAECAwFn"
+    "AAQEAF8AAAAiTQUBAgIjAk4AABcVDw0ADAAMJiEGCBgrNxEzMhYWFRQGBiMjEREzMjY2NTQmJiMjTNFSfUdHfVJzezFOLy9OMXsBApsgV1NSVx"
+    "/+9wFaDjM2NzQQAAACADL/1ALxAqgAFAAoADVAMhoZGBcTBQIDFAECAAICTAADAwFhAAEBKE0EAQICAGEAAAApAE4WFSIgFSgWKCYjBQgYKwUn"
+    "BgYjIiYmNTQ2NjMyFhYVFAYHFyUyNyc3FzY2NTQmJiMiBgYVFBYWArF1J2pAYIxNTYxgYYxNGBd7/npYObNApgsLOmM9PGM6OmMsbSUoWZ1lZZ"
+    "tZWZtlOGMpcys7qEScG0ElVnc9PXdWV3c+AAACAEwAAAJMApwADwAaADNAMAoBAgQBTAAEAAIBBAJnAAUFAF8AAAAiTQYDAgEBIwFOAAAaGBIQ"
+    "AA8ADxEYIQcIGSszETMyFhYVFAYGBxMjAyMRETMyNjY1NCYmIyNM1FJ9RxxPTs9zy2R9MU8vL08xfQKcHVNQLU42C/7gARn+5wFoDjEzNDAPAA"
+    "AAAAEAKP/0AiwCqAAyADFALh4dBQQEAQMBTAADAwJhAAICKE0AAQEAYQQBAAApAE4BACIgGhgKCAAyATIFCBYrBSImJic3HgIzMjY2NTQmJycu"
+    "AjU0NjYzMhYWFwcmJiMiBgYVFBYWFxceAhUUDgIBKDdoTxJXDDZHJChILTxKVS5ZOUdxPS9bSRVWE1UuJEIqJ0EnSTNaOCxKXQwiRjYaJC8WGj"
+    "UoKTATEwwoSj45UCobNysZIyQXLiMhKBcJEAwqTEAuSTEaAAAAAQAKAAACJAKcAAcAIUAeAgEAAAFfAAEBIk0EAQMDIwNOAAAABwAHERERBQgZ"
+    "KzMRIzUhFSMR6N4CGt4CS1FR/bUAAAABAEz/9AJmApwAEQAkQCEDAQEBIk0AAgIAYQQBAAApAE4BAA4NCggFBAARAREFCBYrBSImNREzERQWMz"
+    "I2NREzERQGAVmRfF5PYGBPXnsMkZIBhf50Y2hoYwGM/nuSkQABAAoAAAJDApwABgAhQB4DAQIAAUwBAQAAIk0DAQICIwJOAAAABgAGEhEECBgr"
+    "MwMzExMzA+/lZ7W2Z+YCnP3SAi79ZAAAAAABAAoAAAM+ApwADAAnQCQLBgMDAwABTAIBAgAAIk0FBAIDAyMDTgAAAAwADBESEhEGCBorMwMzEx"
+    "MzExMzAyMDA7KoZ4J6bnqCZ6dygYECnP3YAij92AIo/WQCKP3YAAABAAoAAAJlApwACwAmQCMKBwQBBAIAAUwBAQAAIk0EAwICAiMCTgAAAAsA"
+    "CxISEgUIGSszEwMzFzczAxMjAwMK9edwr69x5/VxvbwBWAFE9fX+vP6oAQn+9wAAAAEACgAAAkkCnAAIACNAIAcEAQMCAAFMAQEAACJNAwECAi"
+    "MCTgAAAAgACBISBAgYKzMRAzMTEzMDEfvxZ7m4Z/ABAwGZ/r0BQ/5n/v0AAAAAAQAsAAACMwKcAAkALUAqBgEAAQECAksAAAABXwABASJNAAIC"
+    "A18EAQMDIwNOAAAACQAJEhESBQgZKzM1ASE1IRUBIRUsAYr+hQHp/ngBl1EB+lFR/gZRAAIAJv/0AdsB+AAdACkAY0AKIxsPDggFBAEBTEuwFV"
+    "BYQBgAAQECYQACAitNBgEEBABhAwUCAAApAE4bQBwAAQECYQACAitNAAMDI00GAQQEAGEFAQAAKQBOWUAVHx4BAB4pHykaGRMRDAoAHQEdBwgW"
+    "KxciJiY1NDY2NzYmIyIGByc2NjMyFhUVFBYXIycGBicyNjY1NQ4CFRQW0S9OLlOXZQI2PC05CFEUZ0NnXwoHTRQWUi8nRixMcD0zDCJALTtEJQ"
+    "s/RCkkGDk/YWh0PlojRCUrQxxDOh8IFykiIysAAgBG//QCEAKcABIAHgBrtggDAgQFAUxLsBVQWEAdAAICIk0ABQUDYQADAytNBwEEBABhAQYC"
+    "AAApAE4bQCEAAgIiTQAFBQNhAAMDK00AAQEjTQcBBAQAYQYBAAApAE5ZQBcUEwEAGhgTHhQeDAoHBgUEABIBEggIFisFIiYnByMRMxU2NjMyFh"
+    "YVFAYGJzI2NTQmIyIGFRQWATs6UBcWPlQXUDo5YTs7YU9ATU1AQE1NDC8oSwKc+icvPXNSUnM9SGJYWWFhWVhiAAAAAQAm//QB0wH4AB0AMUAu"
+    "GxoMCwQDAgFMAAICAWEAAQErTQADAwBhBAEAACkATgEAGBYQDgkHAB0BHQUIFisFIiYmNTQ2NjMyFhcHJiYjIgYGFRQWFjMyNjcXBgYBDUdoOD"
+    "tsSUNgGE0QPiYlQigpQSUpPRBNHGgMQ3RLSnVDQi4cHiQnUT8+UyglHBwwPwAAAgAm//QCAQKcABUAIQBrthMLAgQFAUxLsBVQWEAdAAICIk0A"
+    "BQUBYQABAStNBwEEBABhAwYCAAApAE4bQCEAAgIiTQAFBQFhAAEBK00AAwMjTQcBBAQAYQYBAAApAE5ZQBcXFgEAHRsWIRchEhENDAkHABUBFQ"
+    "gIFisXIiYmNTQ2NjMyFhc1MxEUFhcjJwYGJzI2NTQmIyIGFRQW+zhiOztiODtQFlQEDU8WFlAlQE1NQEBNTQw9c1JScz0vJ/r+HxlhQUsoL0hi"
+    "WFlhYVlYYgAAAAACACb/9AICAfgAGAAhADtAOBYVAgMCAUwABAACAwQCZwAFBQFhAAEBK00AAwMAYQYBAAApAE4BAB8dGhkTEQ4NCQcAGAEYBw"
+    "gWKwUiJiY1NDY2MzIeAgchHgIzMjY3FwYGAyE0JiYjIgYGARlObDlAbUQ7WjsbBP6CAjNGHio5EVEbZN4BJCM/LCVCKwxFdUlPcz8vT2Q1Pkgd"
+    "GxYYKzgBMCNAKRw+AAABAA8AAAEeAsIAFABVS7ARUFhAHQADAwJhAAICKk0FAQAAAV8EAQEBJU0HAQYGIwZOG0AbAAIAAwECA2kFAQAAAV8EAQ"
+    "EBJU0HAQYGIwZOWUAPAAAAFAAUERMhJBERCAgcKzMRIzUzNTQ2NjMzFSMiBhUVMxUjEWNUVBQ6NzY0IBNnZwGtQ0ozPBlHGiZLQ/5TAAAAAgAm"
+    "/0AB6gH4AB8ALQB3QAwaDAIFBgUEAgECAkxLsB1QWEAfAAEHAQABAGUABgYDYQQBAwMrTQgBBQUCYQACAiMCThtAIwABBwEAAQBlAAQEJU0ABg"
+    "YDYQADAytNCAEFBQJhAAICIwJOWUAZISABACknIC0hLRwbGBYQDgkHAB8BHwkIFisFIiYmJzcWFjMyNjU1BgYjIiYmNTQ2NjMyFhc3MxEUBgMy"
+    "NjY1NCYmIyIGFRQWARIoTz0NVA5AH003F0w7N2A7O2A3O0wXFz1ffiY/Jyc/Jj1PT8AXNCkXJxpKSEInLjlvT1BuOi8nTv4/dnkBDyROPz9OI1"
+    "tVVVwAAAEARgAAAd4CnAAUAC1AKgMBAgMBTAAAACJNAAMDAWEAAQErTQUEAgICIwJOAAAAFAAUJBMjEQYIGiszETMVNjYzMhYVESMRNCYmIyIG"
+    "FRFGVBVMP1pKVA4vMD1GApz3IzBpVf7GASEmQShTUP7zAAACAC0AAADbAssACwARAFlLsBFQWEAcBQEAAAFhAAEBKk0AAgIDXwADAyVNBgEEBC"
+    "METhtAGgABBQEAAwEAaQACAgNfAAMDJU0GAQQEIwROWUAVDAwBAAwRDBEQDw4NBwUACwELBwgWKxMiJjU0NjMyFhUUBgMRIzUzEZwZJSUZGiUl"
+    "REWZAk4lGhokJBoaJf2yAa1D/hAAAAL/xv9fAMICywALABkAWUuwEVBYQBwFAQAAAWEAAQEqTQAEBCVNAAMDAmEGAQICJwJOG0AaAAEFAQAEAQ"
+    "BpAAQEJU0AAwMCYQYBAgInAk5ZQBUNDAEAFRQQDgwZDRkHBQALAQsHCBYrEyImNTQ2MzIWFRQGAyc1FzI2NjURMxEUBgaEGiUlGhokJKE3Lyos"
+    "D1QfTQJOJRoaJCQaGiX9EQJJAQ8qKgHk/hdASR8AAAAAAQBGAAAB4AKcAAsAKkAnCgkGAwQCAQFMAAAAIk0AAQElTQQDAgICIwJOAAAACwALEh"
+    "IRBQgZKzMRMxE3MwcTIycHFUZUyGW71GelOgKc/nXfzf7d5T+mAAEARgAAAOACmwAMACFAHgABASJNAAICAGIDAQAAIwBOAQALCQYFAAwBDAQI"
+    "FiszIiYmNREzERQWMzMVuy8zE1QQIxMTNjMCH/3vJhpKAAAAAQBGAAADBQH4ACQAVrYJAwIDBAFMS7AdUFhAFgYBBAQAYQIBAgAAJU0IBwUDAw"
+    "MjA04bQBoAAAAlTQYBBAQBYQIBAQErTQgHBQMDAyMDTllAEAAAACQAJCQTJBMkIxEJCB0rMxEzFzY2MzIWFzY2MzIWFREjETQmJiMiBhURIxE0"
+    "JiYjIgYVEUY+FhVJNzlGEB5VNFZKVA8tLjZBVA8tLjZCAfBLIzAuKS4paVX+xgEhJkEoU1D+8wEhJkEoU1D+8wAAAAEARgAAAd4B+AAUAEy1Aw"
+    "ECAwFMS7AdUFhAEwADAwBhAQEAACVNBQQCAgIjAk4bQBcAAAAlTQADAwFhAAEBK00FBAICAiMCTllADQAAABQAFCQTIxEGCBorMxEzFzY2MzIW"
+    "FREjETQmJiMiBhURRj4WFUw/WkpUDi8wPUYB8EsjMGlV/sYBISZBKFNQ/vMAAAIAJv/0AgIB+AATACMALUAqAAMDAWEAAQErTQUBAgIAYQQBAA"
+    "ApAE4VFAEAHRsUIxUjCwkAEwETBggWKwUiLgI1ND4CMzIeAhUUDgInMjY2NTQmJiMiBgYVFBYWARQrVEUqKkVUKytVRSkpRVUrJEQsLEQkI0Us"
+    "LEUMHj9iQ0NiPx4eP2JDQ2I/HkonUUBAUScnUUBAUScAAgBG/18CEAH4ABIAHgBothEDAgQFAUxLsB1QWEAdAAUFAGEBAQAAJU0HAQQEAmEAAg"
+    "IpTQYBAwMnA04bQCEAAAAlTQAFBQFhAAEBK00HAQQEAmEAAgIpTQYBAwMnA05ZQBQUEwAAGhgTHhQeABIAEiYjEQgIGSsXETMXNjYzMhYWFRQG"
+    "BiMiJicVNzI2NTQmIyIGFRQWRj0XF1A6OWE7O2E5OlAXi0BNTUBATU2hApFOJy89c1JRdD0vKOzdYlhZYWFZWGIAAAACACb/UwJ0AfgAHgAqAK"
+    "xADxMFAgUGGwEEARwBAAQDTEuwHVBYQCIABgYCYQMBAgIrTQgBBQUBYQABASlNAAQEAGEHAQAAJwBOG0uwKVBYQCYAAwMlTQAGBgJhAAICK00I"
+    "AQUFAWEAAQEpTQAEBABhBwEAACcAThtAIwAEBwEABABlAAMDJU0ABgYCYQACAitNCAEFBQFhAAEBKQFOWVlAGSAfAQAmJB8qICoaGBUUEQ8JBw"
+    "AeAR4JCBYrBSImJjU1BgYjIiYmNTQ2NjMyFhc3MxEUFjMyNxUGBiUyNjU0JiMiBhUUFgIfIjwlFlE7OGE7O2E4O1EWFz0hJhojEyz+3EBNTUBA"
+    "Tk6tGj85ZigvPXRRUnM9LydO/fgbKw1OBgjpYlhZYWFZWGIAAAABAEYAAAFPAfgADgBJtQMBAwIBTEuwHVBYQBIAAgIAYQEBAAAlTQQBAwMjA0"
+    "4bQBYAAAAlTQACAgFhAAEBK00EAQMDIwNOWUAMAAAADgAOIRMRBQgZKzMRMxc2NjMVIiIHBgYVFUY9GxpZPgcPB1VDAfBcLTdXAQdoXNUAAQAf"
+    "//QBuQH5AC0AMUAuHBsFBAQBAwFMAAMDAmEAAgIrTQABAQBhBAEAACkATgEAIB4ZFwkHAC0BLQUIFisXIiYmJzcWFjMyNjY1NCYnJy4CNTQ2Nj"
+    "MyFhcHJiYjIgYVFBYXFx4CFRQGBu8rU0ERUQtLKR41IkEtRSQ+JjhXMDtpFk8NQSMmPjUnQShILjpcDBs3Kh4sJxIiFikiCQ4IHTYtLT0gMTQd"
+    "Hh0iICAdCA0IHjs1L0IjAAEAFAAAARwCbQAUADVAMgADAgOFBQEBAQJfBAECAiVNAAYGAGIHAQAAIwBOAQATEQ4NDAsKCQgHBgUAFAEUCAgWKz"
+    "MiJiY1ESM1MzUzFTMVIxEUFjMzFd0vMxNUVFRgYA8kLRM2MwExQ319Q/7dJhpKAAAAAQBE//QB0gHxABUAULUTAQIBAUxLsBVQWEATAwEBASVN"
+    "AAICAGEEBQIAACkAThtAFwMBAQElTQAEBCNNAAICAGEFAQAAKQBOWUARAQASERAPDAoGBQAVARUGCBYrFyImJjURMxEUFhYzMjY1ETMRIycGBu"
+    "M6Rh9UGi8fO0NUPxUVSAwxVzgBPf7XNzwXU08BEf4PSCQwAAABAAAAAAG5AfAABgAhQB4DAQIAAUwBAQAAJU0DAQICIwJOAAAABgAGEhEECBgr"
+    "MwMzExMzA7GxW4KBW7EB8P5+AYL+EAAAAAABAAAAAAKOAfAADAAnQCQLBgMDAwABTAIBAgAAJU0FBAIDAyMDTgAAAAwADBESEhEGCBorMwMzEx"
+    "MzExMzAyMDA4+PWl9jV2JfWo5NbGwB8P6RAW/+kQFv/hABj/5xAAABAAAAAAHNAfAACwAmQCMKBwQBBAIAAUwBAQAAJU0EAwICAiMCTgAAAAsA"
+    "CxISEgUIGSsxNyczFzczBxcjJwe1rGN6e2OstWOEg//xrKzx/7m5AAABAAD/XwGtAe8AEAAoQCUJBgIAAQFMAgEBASVNAAAAA2IEAQMDJwNOAA"
+    "AAEAAPEhQhBQgZKxc1MzI2NjcDMxMTMwMOAiMlIiQmFwuzXXp6XLASJT44oUoLJSYB8P6CAX79+zU9GQAAAAEAKAAAAa4B8AAJAC1AKgYBAAEB"
+    "AgJLAAAAAV8AAQElTQACAgNfBAEDAyMDTgAAAAkACRIREgUIGSszNQEhNSEVASEVKAEd/uwBc/7jASdKAVxKSv6kSgABADUCPwF4ArcACQAnsQ"
+    "ZkREAcCAEBAAFMAAABAIUDAgIBAXYAAAAJAAkSIgQIGCuxBgBEEzc2MzIXFyMnBzVwFB4dFHBeREMCP2UTE2U9PQAAAAABADUCOQF4ArEACQAp"
+    "sQZkREAeBQEAAQFMAgEBAAGFAwEAAHYBAAcGBAMACQEJBAgWK7EGAEQTIicnMxc3MwcG1x4UcF5DRF5wFAI5E2U9PWUTAAABADUCOQFbArEADQ"
+    "AxsQZkREAmAwEBAgGFAAIAAAJZAAICAGEEAQACAFEBAAsKCAYEAwANAQ0FCBYrsQYARBMiJiczFhYzMjY3MwYGyDdRC0UJKhsaKgpFClMCOUUz"
+    "Fx4eFzNFAAAAAAEANQJOAKECugALACexBmREQBwAAQAAAVkAAQEAYQIBAAEAUQEABwUACwELAwgWK7EGAEQTIiY1NDYzMhYVFAZrFiAgFhcfHw"
+    "JOIBYXHx8XFiAAAAIADwIvAOkDCQANABkAObEGZERALgABAAMCAQNpBQECAAACWQUBAgIAYQQBAAIAUQ8OAQAVEw4ZDxkJBwANAQ0GCBYrsQYA"
+    "RBMiJiY1NDY2MzIWFRQGJzI2NTQmIyIGFRQWfh8yHh4yHy49PTAWHh4WFh4eAi8eMh0eMR5BLCxBOh4VFR4eFRUeAAAAAQA1/1MA0gAAABIAXL"
+    "EGZERAChABAgERAQACAkxLsAtQWEAXAAECAgFwAAIAAAJZAAICAGIDAQACAFIbQBYAAQIBhQACAAACWQACAgBiAwEAAgBSWUANAQAODAcGABIB"
+    "EgQIFiuxBgBEFyImNTQ2NzMGBhUUFjMyNjcVBpMtMSslTTMkHBUJEwoirTIgHzMJEyUTFBQEBDYMAAAAAQA1AaIAtgKcAA0AIEAdCAEAAQFMAg"
+    "EAAAFfAAEBIgBOAQAHBgANAQ0DCBYrEyImNTQ3NzMHFhYVFAZ2GyYFPjcvFx8mAaInGQwNoXoEJBgbJQAAAQA1Aa0AtgKoAA0AH0AcAQEBAAFM"
+    "AgEBAQBhAAAAKAFOAAAADQANJgMIFysTNyYmNTQ2MzIWFRQHBzwvFx8mGhsmBT4BrXsEIxgbJiYaDA2iAAAAAQA1/3oAtgB1AA0AJEAhAQEBAA"
+    "FMAAABAQBZAAAAAV8CAQEAAU8AAAANAA0mAwgXKxc3JiY1NDYzMhYVFAcHPC8XHyYaGyYFPoZ7BCMYGyYmGgwNogAAAAIANQGiAVkCnAAOAB0A"
+    "LEApGAkCAAEBTAUCBAMAAAFfAwEBASIAThAPAQAXFg8dEB0IBwAOAQ4GCBYrEyImNTQ2NzczBxYWFRQGMyImNTQ2NzczBxYWFRQGdhkoBAQ7Ny"
+    "8XHyaJGSgEBDs3LxcfJgGiIxgLEQqZegQkGBslIxgLEQqZegQkGBslAAAAAgA1Aa0BWQKoAA0AGwArQCgPAQIBAAFMBQMEAwEBAGECAQAAKAFO"
+    "Dg4AAA4bDhsWFAANAA0mBggXKxM3JiY1NDYzMhYVFAcHMzcmJjU0NjMyFhUUBwc8LxcfJhobJgU+bC8XHyYbGyUFPQGtewQjGBsmJhoMDaJ7BC"
+    "MYGyYmGgwNogAAAgA1/3oBWQB1AA0AGwAxQC4PAQIBAAFMAgEAAQEAWQIBAAABXwUDBAMBAAFPDg4AAA4bDhsWFAANAA0mBggXKxc3JiY1NDYz"
+    "MhYVFAcHMzcmJjU0NjMyFhUUBwc8LxcfJhobJgU+bC8XHyYbGyUFPYZ7BCMYGyYmGgwNonsEIxgbJiYaDA2iAAEAKAAAAfUCnAALAClAJgACAi"
+    "JNBAEAAAFfAwEBASVNBgEFBSMFTgAAAAsACxERERERBwgbKzMRIzUzNTMVMxUjEea+vlG+vgGgUKysUP5gAAAAAAEAKAAAAfUCnAATADdANAcB"
+    "AQgBAAkBAGcABAQiTQYBAgIDXwUBAwMlTQoBCQkjCU4AAAATABMRERERERERERELCB8rMzUjNTM1IzUzNTMVMxUjFTMVIxXmvr6+vlG+vr6+rE"
+    "+lUKysUKVPrAAAAAABADUAWAGBAaQADwAfQBwAAQAAAVkAAQEAYQIBAAEAUQEACQcADwEPAwgWKzciJiY1NDY2MzIWFhUUBgbbLkstLUsuLkst"
+    "LUtYLUwtLkstLUsuLUwtAAAAAwA1//QCgwB1AAsAFwAjADBALQUDAgEBAGEIBAcCBgUAACkAThkYDQwBAB8dGCMZIxMRDBcNFwcFAAsBCwkIFi"
+    "sFIiY1NDYzMhYVFAYhIiY1NDYzMhYVFAYzIiY1NDYzMhYVFAYCQxsmJhsaJib+GBomJhobJibMGyUlGxsmJgwmGhsmJhsaJiYaGyYmGxomJhob"
+    "JiYbGiYAAAAABwAm//QFCgKoAA8AEwAfAC8APwBLAFcAtUuwFVBYQDIQAQQOAQALBABpCQEHDQELCgcLagAFBQFhAgEBAShNFAwTAwoKA2ESCB"
+    "EGDwUDAyMDThtAOhABBA4BAAsEAGkJAQcNAQsKBwtqAAICIk0ABQUBYQABAShNDwEDAyNNFAwTAwoKBmESCBEDBgYpBk5ZQDtNTEFAMTAhIBUU"
+    "EBABAFNRTFdNV0dFQEtBSzk3MD8xPyknIC8hLxsZFB8VHxATEBMSEQkHAA8BDxUIFisTIiYmNTQ2NjMyFhYVFAYGAwEzAQMyNjU0JiMiBhUUFg"
+    "EiJiY1NDY2MzIWFhUUBgYhIiYmNTQ2NjMyFhYVFAYGJTI2NTQmIyIGFRQWITI2NTQmIyIGFRQW3DJTMTFTMjJSMTFSVAHUWP4sNiw/PywsQEAC"
+    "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"
+    "kCJgApAAAABgFYZwAAAP//ACb/9AHbAwkCJgApAAAABwFoAJoAAP//ACb/9AHbAsMCJgApAAAABwFMANgAAP//ADL/SwJqAqgCJgARAAAABwFU"
+    "AQMAAP//ACb/SwHTAfgCJgArAAAABwFUALUAAP//AEwAAAIRA2ACJgATAAAABwFfALYAAP//AEwAAAIRA2ACJgATAAAABwFNAPYAAP//AEwAAA"
+    "IRA2MCJgATAAAABwFWAI4AAP//AEwAAAIRA08CJgATAAABBwCSAFsAlgAIsQECsJawNSsAAP//ACb/9AICAsMCJgAtAAAABwFeAK0AAP//ACb/"
+    "9AICAsMCJgAtAAAABwFMAOoAAP//ACb/9AICArcCJgAtAAAABgFVdwAAAP//ACb/9AICArkCJgAtAAAABgFYeQAAAP//AEIAAAFcA2ACJgAXAA"
+    "AABgFfVQAAAP//AEIAAAFcA2ACJgAXAAAABwFNAJUAAP//AC0AAAFwA2MCJgAXAAAABgFWLQAAAP//AC8AAAFuA08CJgAXAAABBwCS//oAlgAI"
+    "sQECsJawNSsAAP//ABoAAADGAsMCJgFiAAAABgFeGgAAAP//AC0AAAD5AsMCJgFiAAAABgFMVwAAAP///+QAAAEnArcCJgFiAAAABgFV5AAAAP"
+    "///+YAAAElArkCJgFiAAAABgFY5gAAAP//AEwAAAJlA1UCJgAcAAABBwCrAJAArAAIsQEBsKywNSsAAP//ADL/9AKlA2ACJgAdAAAABwFfAPIA"
+    "AP//ADL/9AKlA2ACJgAdAAAABwFNATIAAP//ADL/9AKlA2MCJgAdAAAABwFWAMoAAP//ADL/9AKlA1UCJgAdAAABBwCrAJIArAAIsQIBsKywNS"
+    "sAAP//ADL/9AKlA08CJgAdAAABBwCSAJcAlgAIsQICsJawNSsAAP//AEz/9AJmA2ACJgAjAAAABwFfAN8AAP//AEz/9AJmA2ACJgAjAAAABwFN"
+    "AR8AAP//AEz/9AJmA2MCJgAjAAAABwFWALcAAP//AEz/9AJmA08CJgAjAAABBwCSAIQAlgAIsQECsJawNSsAAP//AAoAAAJJA2ACJgAnAAAABw"
+    "FNAPAAAP//AEYAAAHeAqkCJgA2AAAABgFvewAAAP//ACb/9AICAsMCJgA3AAAABwFeAKgAAP//ACb/9AICAsMCJgA3AAAABwFMAOUAAP//ACb/"
+    "9AICArcCJgA3AAAABgFVcgAAAP//ACb/9AICAqkCJgA3AAAABgFvbwAAAP//ACb/9AICArkCJgA3AAAABgFYdAAAAP//AET/9AHSAsMCJgA9AA"
+    "AABwFeAJ8AAP//AET/9AHSAsMCJgA9AAAABwFMANwAAP//AET/9AHSArcCJgA9AAAABgFVaQAAAP//AET/9AHSArkCJgA9AAAABgFYawAAAP//"
+    "AAD/XwGtAsMCJgBBAAAABwFMAK0AAP//AAD/XwGtArkCJgBBAAAABgFYPAAAAP//ACj/9AIsA10CJgAhAAABBwBEAFMArAAIsQEBsKywNSsAAP"
+    "//AB//9AG5ArECJgA7AAAABgFRTgAAAP//AAoAAAJJA08CJgAnAAABBwCSAFUAlgAIsQECsJawNSsAAP//ACwAAAIzA10CJgAoAAABBwBEAFkA"
+    "rAAIsQEBsKywNSsAAP//ACgAAAGuArECJgBCAAAABgFRSwAAAAACABQAAAKWApwAEAAhADdANAYBAQcBAAQBAGcABQUCXwACAiJNAAQEA18IAQ"
+    "MDIwNOAAAhIB8eHRsTEQAQAA8hEREJCBkrMxEjNTMRMzIeAhUUDgIjJzMyPgI1NC4CIyMVMxUjc19ftlCFYjY2YoVQWFY0YU0tLU1hNFaMjAEv"
+    "UAEdIUyBX2CBTSFPETNnVVVlMxHOUAAA//8AOP/0AkgCqAAGAAX8AAABAG0AAAISApwADQBQS7AqUFhAGgACAAEAAgFnAAMDFE0EAQAABV8GAQ"
+    "UFFQVOG0AaAAMCA4UAAgABAAIBZwQBAAAFXwYBBQUVBU5ZQA4AAAANAA0RExEREQcHGyszNTMRIzUyNjY3MxEzFW2ysjBSPQ44oE0Bq0MOKin9"
+    "sU0A//8ATwAAAjACqAAGAActAP//AFT/9AIsAqgABgAIKgD//wAzAAACTQKcAAYACQ0A//8AVv/0AikCnAAGAAogAP//AFH/9AIvAqgABgALFQ"
+    "D//wBZAAACJgKcAAYADEoA//8ASP/0AjcCqAAGAA0MAP//AFEAAAIvAqcABgAOFQD//wAKAAACaANdAiYADwAAAQcARQBxAKwACLECAbCssDUr"
+    "AAD//wAm//QB2wKxAiYAKQAAAAYBTnQAAAD//wAK/1MCaAKdAiYADwAAAAcBZwHKAAD//wAm/1MB2wH4AiYAKQAAAAcBZgE+AAD//wBMAAACEQ"
+    "M9AiYAEwAAAQcAWwBxAKEACLEBAbChsDUrAAD//wAm//QCAgKcAiYALQAAAAcBYwCPAAD//wBMAAACEQNmAiYAEwAAAQcARgDFAKwACLEBAbCs"
+    "sDUrAAD//wAm//QCAgK6AiYALQAAAAcBWgDjAAD//wBM/1MCEQKcAiYAEwAAAAcBZwFdAAAAAgAm/1MCAgH4ACoAMwCDQA8WFQIDAiEBBAAiAQ"
+    "UEA0xLsClQWEAoAAYAAgMGAmcABwcBYQABAStNAAMDAGEIAQAAKU0ABAQFYQAFBScFThtAJQAGAAIDBgJnAAQABQQFZQAHBwFhAAEBK00AAwMA"
+    "YQgBAAApAE5ZQBcBADEvLCslIx8dExEODQkHACoBKgkIFisFIiYmNTQ2NjMyHgIHIR4CMzI2NxcGBwYGFRQWMzI2NxUGIyImNTQ2NwMhNCYmIy"
+    "IGBgEZTmw5QG1EO1o7GwT+ggIzRh4qORFRHzggIxwVCRMKIh0tMRENmwEkIz8sJUIrDEV1SU9zPy9PZDU+SB0bFhgyGhIoFxgVBAQ2DDMlFiUO"
+    "ATAjQCkcPv//AEwAAAIRA10CJgATAAABBwBEAFkArAAIsQEBsKywNSsAAP//ACb/9AICArECJgAtAAAABgFRdwAAAP//ADL/9AKlA3ACJgAdAA"
+    "ABBwCqAMUArAAIsQICsKywNSsAAP//ACb/9AICAsQCJgA3AAAABwFgAKIAAP//AEIAAAFcAz0CJgAXAAABBwBbABAAoQAIsQEBsKGwNSsAAP//"
+    "//wAAAEQApwCJgFiAAAABgFj/AAAAP//AEL/UwFcApwCJgAXAAAABgFndAAAAP//ACL/UwDbAssCJgAxAAAABgBI7QAAAP//ADL/9AJqA2ACJg"
+    "ARAAAABwFNAScAAP//ACb/9AHTAsMCJgArAAAABwFMAOQAAP//ADL/9AJqA2YCJgARAAABBwBGAPYArAAIsQEBsKywNSsAAP//ACb/9AHTAroC"
+    "JgArAAAABwFaAN0AAP//ACj/9AIsA2ACJgAhAAAABwFNAPAAAP//AB//9AG5AsMCJgA7AAAABwFMAMEAAP//AEz/9AJmAz0CJgAjAAABBwBbAJ"
+    "oAoQAIsQEBsKGwNSsAAP//AET/9AHSApwCJgA9AAAABwFjAIEAAP//AEz/9AJmA3gCJgAjAAABBwBHAN0AbwAIsQECsG+wNSsAAP//AET/9AHS"
+    "AwkCJgA9AAAABwFoAJ4AAP//AEz/9AJmA3ACJgAjAAABBwCqALIArAAIsQECsKywNSsAAP//AET/9AHSAsQCJgA9AAAABwFgAJkAAP//AEz/Uw"
+    "JmApwCJgAjAAAABwFnAQ4AAAABAET/UwHSAfEAJgBrQBMkAQIBIxECAAIaAQQAGwEFBARMS7ApUFhAHAMBAQElTQACAgBhBgEAAClNAAQEBWIA"
+    "BQUnBU4bQBkABAAFBAVmAwEBASVNAAICAGEGAQAAKQBOWUATAQAeHBgWEA8MCgYFACYBJgcIFisXIiYmNREzERQWFjMyNjURMxEGBhUUFjMyNj"
+    "cVBiMiJjU0NjcnBgbjOkYfVA4tLTtDVDMkHBUJEwoiHS0xMSwUFUgMMVc4AT3+3CZCJ1NPARH+DxMlExQUBAQ2DDIgJTIIRCQwAAAA//8ATAAA"
+    "AmUDYAImABwAAAAHAU0BMAAA//8ARgAAAd4CwwImADYAAAAHAUwA8QAA//8ATAAAAmUDXQImABwAAAEHAEQAkwCsAAixAQGwrLA1KwAA//8ARg"
+    "AAAd4CsQImADYAAAAGAVF+AAAA//8ALAAAAjMDYAImACgAAAAHAU0A9gAA//8AKAAAAa4CwwImAEIAAAAHAUwAvgAA//8ALAAAAjMDZgImACgA"
+    "AAEHAEYAxQCsAAixAQGwrLA1KwAA//8AKAAAAa4CugImAEIAAAAHAVoAtwAAAAIACgAAArwCnAATABcAO0A4BQMCAQsGAgAKAQBnAAoACAcKCG"
+    "cEAQICIk0MCQIHByMHTgAAFxYVFAATABMRERERERERERENCB8rMxEjNTM1MxUhNTMVMxUjESMRIRERITUhVkxMXgFeXkxMXv6iAV7+ogH4TVdX"
+    "V1dN/ggBL/7RAYB4AAEAFAAAAgECnAAcADtAOAsBBgcBTAMBAQQBAAUBAGcAAgIiTQAHBwVhAAUFK00JCAIGBiMGTgAAABwAHCQTIxERERERCg"
+    "geKzMRIzUzNTMVMxUjFTY2MzIWFREjETQmJiMiBhURaVVVVKCgFUw/WkpUDi8wPUYCJEM1NUN/IzBpVf7GASEmQShTUP7zAAAA//8AMv/0AoID"
+    "XQImABUAAAEHAEUAnwCsAAixAQGwrLA1KwAA//8AJv9AAeoCsQImAC8AAAAGAU55AAAA//8AMv/0AoIDZgImABUAAAEHAEYA/ACsAAixAQGwrL"
+    "A1KwAA//8AJv9AAeoCugImAC8AAAAHAVoA1gAA//8AJv9AAeoDBQImAC8AAAEPAVcBlQILwAAACbECAbgCC7A1KwAAAP//AEz/BgIRApwCJgAa"
+    "AAAABwFXANcAAP//ADf/BgDgApsCJgA0AAAABgFXNwAAAP//AAoAAAIkA10CJgAiAAABBwBEAEAArAAIsQEBsKywNSsAAP//AEYAAAEpAqUCJg"
+    "A0AAABBwFSALH//wAJsQEBuP//sDUrAP//AEwAAAIRAqcCJgAaAAABBwFSASEAAQAIsQEBsAGwNSsAAP//ABQAAAFUAtwCJgA8AAABBwFSANwA"
+    "NgAIsQEBsDawNSsAAP//AEz/BgJlApwCJgAcAAAABwFXAN0AAP//AEb/BgHeAfgCJgA2AAAABwFXAKcAAP//AEwAAAJMA2ACJgAgAAAABwFNAP"
+    "UAAP//AEYAAAFPAsMCJgA6AAAABwFMAJgAAP//AEwAAAJMA10CJgAgAAABBwBEAFgArAAIsQIBsKywNSsAAP//ACUAAAFoArECJgA6AAAABgFR"
+    "JQAAAP//ABQAAAKWApwCBgD4AAAAAgAm//QCQgKcAB0AKQCHthsLAggJAUxLsBVQWEAnBQEDBgECAQMCaAAEBCJNAAkJAWEAAQErTQsBCAgAYQ"
+    "cKAgAAKQBOG0ArBQEDBgECAQMCaAAEBCJNAAkJAWEAAQErTQAHByNNCwEICABhCgEAACkATllAHx8eAQAlIx4pHykaGRUUExIREA8ODQwJBwAd"
+    "AR0MCBYrFyImJjU0NjYzMhYXNSM1MzUzFTMVIxEUFhcjJwYGJzI2NTQmIyIGFRQW+zhiOztiODtQFqOjVFJSBA1PFhZQJUBNTUBATU0MPXNSUn"
+    "M9LyeCQzU1Q/6XGWFBSygvSGJYWWFhWVhiAAAA//8ATAAAAm8DXQImABIAAAEHAEQAcACsAAixAgGwrLA1KwAA//8AJv/0AoECpQAmACwAAAEH"
+    "AVICCf//AAmxAgG4//+wNSsA//8ATP8GAmkCnAImABkAAAAHAVcA4AAA//8ARv8GAeACnAImADMAAAAHAVcAoQAA//8AMv8GAoICqAImABUAAA"
+    "AHAVcBCQAA//8AMv/0AmoDXQImABEAAAEHAEQAigCsAAixAQGwrLA1KwAA//8AJv/0AdMCsQImACsAAAAGAVFxAAAA//8AKP9LAiwCqAImACEA"
+    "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"
+    "cGABIBEgQHFisXIiY1NDY3MwYGFRQWMzI2NxUGXi0xJhNkKi0cFQkTCiKtMiAkLQoPIRoVFAQENgwAAAIAAAIvANoDCQANABkAObEGZERALgAB"
+    "AAMCAQNpBQECAAACWQUBAgIAYQQBAAIAUQ8OAQAVEw4ZDxkJBwANAQ0GCBYrsQYARBMiJiY1NDY2MzIWFRQGJzI2NTQmIyIGFRQWbx8yHh4yHy"
+    "49PTAWHh4WFh4eAi8eMh0eMR5BLCxBOh4VFR4eFRUeAAD//wAAAp4A2gN4AQYAR/FvAAixAAKwb7A1KwAA//8AH/8GAbkB+QImADsAAAAHAVcA"
+    "jAAAAAEAJgDQATYBIQADAB5AGwAAAQEAVwAAAAFfAgEBAAFPAAAAAwADEQMIFys3NSEVJgEQ0FFRAAD//wAU/0sBHAJtAiYAPAAAAAYBVF4AAA"
+    "D//wAU/wYBHAJtAiYAPAAAAAYBV10AAAD//wAU/wYBHAJtAiYAPAAAAAYBV10AAAAAAQAAAj8BSQKpABwAObEGZERALgAEAQAEWQUBAwABAAMB"
+    "aQAEBABhAgYCAAQAUQEAFxURDw0LCQgHBQAcARwHCBYrsQYARBMiJicmJiMiByM2NjMyFhYzMjY3NjYzMhYVFAYG6BAgFA8bDyUFQQk5KBwoIx"
+    "UPEQcGEAcOERosAj8LCggOKTUzFRYMCwsIEwwPIhkA//8AAALrAUkDVQEHAKv/ywCsAAixAAGwrLA1KwAAAA0AogADAAEECQAAAGIAAAADAAEE"
+    "CQABACoAYgADAAEECQACAA4AjAADAAEECQADAE4AmgADAAEECQAEADoA6AADAAEECQAFAEYBIgADAAEECQAGADgBaAADAAEECQAIACIBoAADAA"
+    "EECQAJAHoBwgADAAEECQALAEICPAADAAEECQAMAC4CfgADAAEECQANASICrAADAAEECQAOADYDzgBDAG8AcAB5AHIAaQBnAGgAdAAgADIAMAAy"
+    "ADAAIABCAHIAYQBpAGwAbABlACAASQBuAHMAdABpAHQAdQB0AGUAIABvAGYAIABBAG0AZQByAGkAYwBhACwAIABJAG4AYwAuAEEAdABrAGkAbg"
+    "BzAG8AbgAgAEgAeQBwAGUAcgBsAGUAZwBpAGIAbABlAFIAZQBnAHUAbABhAHIAMQAuADAAMAA2ADsATgBPAE4ARQA7AEEAdABrAGkAbgBzAG8A"
+    "bgBIAHkAcABlAHIAbABlAGcAaQBiAGwAZQAtAFIAZQBnAHUAbABhAHIAQQB0AGsAaQBuAHMAbwBuACAASAB5AHAAZQByAGwAZQBnAGkAYgBsAG"
+    "UAIABSAGUAZwB1AGwAYQByAFYAZQByAHMAaQBvAG4AIAAxAC4AMAAwADYAOwAgAHQAdABmAGEAdQB0AG8AaABpAG4AdAAgACgAdgAxAC4AOAAu"
+    "ADMAKQBBAHQAawBpAG4AcwBvAG4ASAB5AHAAZQByAGwAZQBnAGkAYgBsAGUALQBSAGUAZwB1AGwAYQByAEIAcgBhAGkAbABsAGUAIABJAG4Acw"
+    "B0AGkAdAB1AHQAZQBFAGwAbABpAG8AdAB0ACAAUwBjAG8AdAB0ACwAIABNAGUAZwBhAG4AIABFAGkAcwB3AGUAcgB0AGgALAAgAEwAaQBuAHUA"
+    "cwAgAEIAbwBtAGEAbgAsACAAVABoAGUAbwBkAG8AcgBlACAAUABlAHQAcgBvAHMAawB5AGgAdAB0AHAAcwA6AC8ALwB3AHcAdwAuAEIAcgBhAG"
+    "kAbABsAGUASQBuAHMAdABpAHQAdQB0AGUALgBvAHIAZwAvAGgAdAB0AHAAOgAvAC8AaABlAGwAbABvAGEAcABwAGwAaQBlAGQALgBjAG8AbQBU"
+    "AGgAaQBzACAARgBvAG4AdAAgAFMAbwBmAHQAdwBhAHIAZQAgAGkAcwAgAGwAaQBjAGUAbgBzAGUAZAAgAHUAbgBkAGUAcgAgAHQAaABlACAAUw"
+    "BJAEwAIABPAHAAZQBuACAARgBvAG4AdAAgAEwAaQBjAGUAbgBzAGUALAAgAFYAZQByAHMAaQBvAG4AIAAxAC4AMQAuACAAVABoAGkAcwAgAGwA"
+    "aQBjAGUAbgBzAGUAIABpAHMAIABhAHYAYQBpAGwAYQBiAGwAZQAgAHcAaQB0AGgAIABhACAARgBBAFEAIABhAHQAOgAgAGgAdAB0AHAAcwA6AC"
+    "8ALwBzAGMAcgBpAHAAdABzAC4AcwBpAGwALgBvAHIAZwAvAE8ARgBMAGgAdAB0AHAAcwA6AC8ALwBzAGMAcgBpAHAAdABzAC4AcwBpAGwALgBv"
+    "AHIAZwAvAE8ARgBMAAAAAgAAAAAAAP+yADkAAAAAAAAAAAAAAAAAAAAAAAAAAAFxAAABAgEDAAMBBAATABQAFQAWABcAGAAZABoAGwAcACQAJQ"
+    "AmACcAKAApACoAKwAsAC0ALgAvADAAMQAyADMANAA1ADYANwA4ADkAOgA7ADwAPQBEAEUARgBHAEgASQBKAEsATABNAE4ATwBQAFEAUgBTAFQA"
+    "VQBWAFcAWABZAFoAWwBcAF0A2ADhANsA3ADdAOAAtgC3AMQAtAC1AMUAggDCAIcAqwDGAL4AvwC8AJ0AqQCkAIoA2gCDAJMBBQEGAI0BBwCIAM"
+    "MA3gEIAJ4AqgD1APQA9gAfACAAIQAiACMAHQAeAD4APwBAAEEAQgBDAAQABQAGAAcACAAJAAoACwAMAA0ADgAPABAAEQASAF4AXwBgAGEAowCE"
+    "AIUAvQCWAOgAhgCOAIsAogCJAJAApgCcAKcAjwCUAJUAuQCZAO8BCQEKAKUAkgELAQwAmAENAJoAmwDfANkAsgCzAIwBDgDiAOMAoQCRAO0AoA"
+    "DqAO4A8AC4ALAAsQDHAK4AYgBjAK0AyQEPARAAagBrAG0AbABuAGkAZABvAMsAZQDIAMoAcQBwAHIAcwDPAMwAzQDOAHUAdAB2AHcAZgDTANAA"
+    "0QCvAGcA1gDUANUAaADrAHgAegB5AHsAfQB8AH8AfgCAAIEA7AC6AOQA5QC7AOYA5wDpAREBEgETARQBFQEWARcBGAEZARoBGwEcAR0BHgEfAS"
+    "ABIQEiASMBJAElASYBJwEoASkBKgErASwA/QD+AS0BLgEvATABMQEyATMBNAE1ATYBNwE4ATkBOgE7ATwBPQE+AT8BQAFBAUIA+AD5AUMBRAFF"
+    "AUYBRwFIAUkBSgFLAUwBTQFOAU8BUAFRAVIBAQFTAVQBVQFWAVcA/wEAAPsA/AFYAVkBWgFbAVwBXQFeAV8BYAFhAWIBYwFkAWUBZgFnAWgBaQ"
+    "FqAWsBbAFtAW4BbwFwANcBcQFyAXMBdAF1AXYBdwF4AXkBegF7AXwBfQF+BE5VTEwCQ1IHdW5pMDBBMAd1bmkwMEIyB3VuaTAwQjMHdW5pMDNC"
+    "Qwd1bmkwMEI5B3VuaTIyMTUHdW5pMjIxOQd1bmkwM0E5CWVzdGltYXRlZAd1bmkwMzk0B3VuaTIxMTMHQW1hY3JvbgdhbWFjcm9uB3plcm8udG"
+    "YGb25lLnRmBnR3by50Zgh0aHJlZS50Zgdmb3VyLnRmB2ZpdmUudGYGc2l4LnRmCHNldmVuLnRmCGVpZ2h0LnRmB25pbmUudGYGQWJyZXZlBmFi"
+    "cmV2ZQdBb2dvbmVrB2FvZ29uZWsHRW1hY3JvbgdlbWFjcm9uCkVkb3RhY2NlbnQKZWRvdGFjY2VudAdFb2dvbmVrB2VvZ29uZWsGRWNhcm9uBm"
+    "VjYXJvbg1PaHVuZ2FydW1sYXV0DW9odW5nYXJ1bWxhdXQHSW1hY3JvbgdpbWFjcm9uB0lvZ29uZWsHaW9nb25lawpDZG90YWNjZW50CmNkb3Rh"
+    "Y2NlbnQGU2FjdXRlBnNhY3V0ZQdVbWFjcm9uB3VtYWNyb24FVXJpbmcFdXJpbmcNVWh1bmdhcnVtbGF1dA11aHVuZ2FydW1sYXV0B1VvZ29uZW"
+    "sHdW9nb25lawZOYWN1dGUGbmFjdXRlBk5jYXJvbgZuY2Fyb24GWmFjdXRlBnphY3V0ZQpaZG90YWNjZW50Cnpkb3RhY2NlbnQESGJhcgRoYmFy"
+    "Ckdkb3RhY2NlbnQKZ2RvdGFjY2VudAd1bmkwMTIzB3VuaTAxM0IHdW5pMDEzQwZUY2Fyb24GbGNhcm9uBkxjYXJvbgZ0Y2Fyb24HdW5pMDE0NQ"
+    "d1bmkwMTQ2BlJhY3V0ZQZyYWN1dGUGUmNhcm9uBnJjYXJvbgZEY3JvYXQGRGNhcm9uBmRjYXJvbgd1bmkwMTM2B3VuaTAxMzcHdW5pMDEyMgd1"
+    "bmkwMjE4B3VuaTAxNjIHdW5pMDIxQQlhY3V0ZWNvbWIOYWN1dGVjb21iLmNhc2UHdW5pMDMwNgx1bmkwMzA2LmNhc2UJY2Fyb24uYWx0B3VuaT"
+    "AzMEMLdW5pMDMwQy5hbHQMdW5pMDMwQy5jYXNlB3VuaTAzMjcHdW5pMDMwMgx1bmkwMzAyLmNhc2UHdW5pMDMyNgd1bmkwMzA4DHVuaTAzMDgu"
+    "Y2FzZQd1bmkwMzA3DHVuaTAzMDcuY2FzZQRFdXJvB3VuaTIwNzQJZ3JhdmVjb21iDmdyYXZlY29tYi5jYXNlB3VuaTAzMEIMdW5pMDMwQi5jYX"
+    "NlB3VuaTAzMDQMdW5pMDMwNC5jYXNlB3VuaTAwQjUHdW5pMDMyOAx1bmkwMzI4LmNhc2UHdW5pMDMwQQx1bmkwMzBBLmNhc2UHdW5pMDIxOQd1"
+    "bmkwMEFEB3RjZWRpbGwHdW5pMDE2Mwd1bmkwMjFCCXRpbGRlY29tYg50aWxkZWNvbWIuY2FzZQABAAH//wAPAAEAAgAOAAAAAAAAALQAAgAbAA"
+    "8ADwABABEAEwABABUAFwABABkAGgABABwAHQABACAAIwABACcAKQABACsALQABAC8AMAABADMANwABADoAPQABAEEAQgABALwA+AABAQMBEwAB"
+    "ARUBIQABASMBKwABAS0BPgABAUABSwABAUwBTwADAVEBWwADAV4BYQADAWIBYgABAWMBZAADAWYBaQADAWoBagABAWwBbgABAW8BcAADAAEAAg"
+    "AAAAwAAAAUAAEAAgFUAVcAAQAWAUwBTQFOAU8BUQFTAVUBVgFYAVkBWgFbAV4BXwFgAWEBYwFkAWgBaQFvAXAAAQAAAAoALgBWAANERkxUABRn"
+    "cmVrABRsYXRuABQABAAAAAD//wADAAAAAQACAANrZXJuABRtYXJrABpta21rACAAAAABAAAAAAABAAEAAAACAAIAAwAEAAoTVh5wHrYAAgAIAA"
+    "IACgsWAAEBDAAEAAAAgQHuAfQB+gIAAg4CFAIeAkQCXgp2AmwKtAqQAtYDRAqoA2YDkApACrQEDgSUCtoK4ATeBkwHegpoCtQKmgquCDAK1Ag+"
+    "CEQJLgrUCtQJfAsCCl4J2gnsCl4KIgouCigKkAouCi4KQAqaCrQKkAqaCnYKdgp2CnYKdgp2CnYK1ArUCtQK1ArUCtQK1ArUCpAKkAqQCpAKmg"
+    "qaCpoKmgqoCqgKqAqoCrQKtAq0CrQKtApoCtQKXgpeCtoLAgpoCrQKdgrUCnYK1AqQCpoKkAqaCpAKmgqQCpoKqAqoCtQK1AraCwIK1ArUCuAK"
+    "ygrUCrQKrgq0CsoK1AraCwIK2grgCuALAgACACUABQAHAAAACQAQAAMAEgAVAAsAFwAaAA8AHQAfABMAIQAiABYAJAAnABgAKwArABwALQAwAB"
+    "0AMgA2ACEAOgA7ACYAPgBBACgAfwB/ACwAhACEAC0AhgCGAC4AlgCWAC8ArACtADAAsACwADIAtQC2ADMAugDJADUAywDXAEUA3QDhAFIA5gDn"
+    "AFcA8QD1AFkA+AD4AF4BAwEOAF8BEQERAGsBEwETAGwBFgEWAG0BGAEaAG4BJAEkAHEBJgEmAHIBNAE1AHMBOQE5AHUBPgFBAHYBRgFLAHoBag"
+    "FqAIAAAQAH/+0AAQCAABAAAQAJ//gAAwAK/+0ADv/qAFz/tAABAA7/8AACAAb/6QAH/+0ACQAGABwACf/RAAwAJAAN/9EAUwAfAHwAHwCE/8kA"
+    "rP/JAK3/yQAGAAb/5AAM/+0ADv/pAFP/4ABc/+QAfP/gAAMACf/pAAz/7QAN/+kAGgAP/+0AJP/tACb/7QAn/+QAKf/yALX/8gC8/+0Avf/tAL"
+    "7/7QC//+0AwP/tAMH/7QDC/+0Aw//yAMT/8gDF//IAxv/yAMf/8gDI//IAyf/yAOb/5AD1/+QBA//tAQT/8gEF/+0BBv/yABsAD//aABj/4AAi"
+    "ABcAKf/qAJb/jgC1/+oAvP/aAL3/2gC+/9oAv//aAMD/2gDB/9oAwv/aAMP/6gDE/+oAxf/qAMb/6gDH/+oAyP/qAMn/6gED/9oBBP/qAQX/2g"
+    "EG/+oBNAAXAUoAFwFLABcACAAi/+0AJP/kACf/0QDm/9EA9f/RATT/7QFK/+0BS//tAAoAD//kALz/5AC9/+QAvv/kAL//5ADA/+QAwf/kAML/"
+    "5AED/+QBBf/kAB8AEf/RABX/0QAd/9EAH//RAD3/1QA+/84AP//OAEH/zgC6/9EAyv/RAN3/0QDe/9EA3//RAOD/0QDh/9EA7f/VAO7/1QDv/9"
+    "UA8P/VAPH/zgDy/84BFf/RARf/0QEc/9UBHv/VASD/1QEi/9UBLf/RAS//0QFE/9EBRf/RACEAD/+uABj/vQAm/+MAJ//tACj/7QAp/+QAO//t"
+    "ALX/5AC8/64Avf+uAL7/rgC//64AwP+uAMH/rgDC/64Aw//kAMT/5ADF/+QAxv/kAMf/5ADI/+QAyf/kAOb/7QD0/+0A9f/tAPb/7QED/64BBP"
+    "/kAQX/rgEG/+QBGv/tAUj/7QFq/+0AEgAPABwAJgATACf/2gBCABMAvAAcAL0AHAC+ABwAvwAcAMAAHADBABwAwgAcAOb/2gD1/9oA9wATAQMA"
+    "HAEFABwBKAATASoAEwBbAA//vQAR/+QAFf/kABj/2gAd/+QAH//kACIAJgAkABMAJQATACcAEwAp/9oAK//RACz/0QAt/9EAL//RADX/7QA2/+"
+    "0AN//RADn/0QA7/+0Alv+iALL/0QC1/9oAtv/RALr/5AC7/9EAvP+9AL3/vQC+/70Av/+9AMD/vQDB/70Awv+9AMP/2gDE/9oAxf/aAMb/2gDH"
+    "/9oAyP/aAMn/2gDK/+QAy//RAND/0QDR/9EA0v/RANP/0QDd/+QA3v/kAN//5ADg/+QA4f/kAOYAEwDn/+0A6P/RAOn/0QDq/9EA6//RAOz/0Q"
+    "D0/+0A9QATAQP/vQEE/9oBBf+9AQb/2gEI/9EBCv/RAQz/0QEO/9EBFf/kARb/0QEX/+QBGP/RARr/7QEk/+0BJv/tAS3/5AEu/9EBL//kATD/"
+    "0QEx/9EBNAAmATn/7QE//9EBQf/RAUT/5AFF/+QBRv/RAUj/7QFKACYBSwAmAWr/7QBLAA//0QAR/+0AFf/tABj/5AAd/+0AH//tACIAHAAkAB"
+    "MAKf/kACv/6QAs/+kALf/pAC//5AA3/+kAOf/pALL/6QC1/+QAtv/pALr/7QC7/+kAvP/RAL3/0QC+/9EAv//RAMD/0QDB/9EAwv/RAMP/5ADE"
+    "/+QAxf/kAMb/5ADH/+QAyP/kAMn/5ADK/+0Ay//pAND/6QDR/+kA0v/pANP/6QDd/+0A3v/tAN//7QDg/+0A4f/tAOj/6QDp/+kA6v/pAOv/6Q"
+    "Ds/+kBA//RAQT/5AEF/9EBBv/kAQj/6QEK/+kBDP/pAQ7/6QEV/+0BFv/pARf/7QEY/+kBLf/tAS7/5AEv/+0BMP/kATH/5AE0ABwBP//pAUH/"
+    "6QFE/+0BRf/tAUb/6QFKABwBSwAcAC0AEf/kABX/5AAd/+QAH//kACn/7QAv/+0APf/kAD7/7QBB/+0Atf/tALr/5ADD/+0AxP/tAMX/7QDG/+"
+    "0Ax//tAMj/7QDJ/+0Ayv/kAN3/5ADe/+QA3//kAOD/5ADh/+QA7f/kAO7/5ADv/+QA8P/kAPH/7QDy/+0BBP/tAQb/7QEV/+QBF//kARz/5AEe"
+    "/+QBIP/kASL/5AEt/+QBLv/tAS//5AEw/+0BMf/tAUT/5AFF/+QAAwAn/9EA5v/RAPX/0QABADIAGAA6AA8AHAAR/+0AFf/tAB3/7QAf/+0AK/"
+    "/xACz/8QAt//EAN//xADn/8QA8//QAsv/xALb/8QC6/+0Au//xALwAHAC9ABwAvgAcAL8AHADAABwAwQAcAMIAHADK/+0Ay//xAND/8QDR//EA"
+    "0v/xANP/8QDd/+0A3v/tAN//7QDg/+0A4f/tAOj/8QDp//EA6v/xAOv/8QDs//EBAwAcAQUAHAEI//EBCv/xAQz/8QEO//EBFf/tARb/8QEX/+"
+    "0BGP/xAS3/7QEv/+0BN//0AT//8QFB//EBRP/tAUX/7QFG//EBbP/0AW7/9AATACYAEwAx/+0AOAAVAD4ADABBAAwASwAiAE4AIgBSACIAgwAi"
+    "AIUAIgDY/+0A2f/tANr/7QDb/+0A8QAMAPIADAES/+0BFP/tAWL/7QAXACUAHAAp//EALgATADwAEAA+ABoAPwAYAEAAFQBBABoAtf/xAMP/8Q"
+    "DE//EAxf/xAMb/8QDH//EAyP/xAMn/8QDxABoA8gAaAQT/8QEG//EBNwAQAWwAEAFuABAABAA+ABAAQQAQAPEAEADyABAADQAPABQAJ//tALwA"
+    "FAC9ABQAvgAUAL8AFADAABQAwQAUAMIAFADm/+0A9f/tAQMAFAEFABQAAQAMAB8AAQCG/6EABAAG/9EAB//hAAkAHwAM/8kABwAYABwAI//rAC"
+    "T/vgAl/9oAJgAcAD//0QBAABwAAgAm/+0ALgAVAAMAGP/HACQAEwBA/+0ABgAj/+QAJP+9ACX/0QA0/+sAP//UAEAAFAACACQAEQAlABIAAwAk"
+    "/9oAJf/kACb/7QABAC7/6wABACUAEwAFABf/5AAk/+QAJf/tACb/7QCW/7oAAgAzADMANQAeAAEAJf/kAAEAJf/tAAgAGP+YACQAJgAlABwALg"
+    "ATADX/vgA4/8cAOv/HAJb/gwACABgAFQAk/+0AAgMQAAQAAAQgBkYAGAAQAAD/9QAAAAAAAAAAAAAAAAAAAAAAAP/z//L/x/++AAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAP++/7QAAAAAAAD/7QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/+T/2gAAAAAAAAAA/+0AAAAAAA"
+    "D/2v/R/+0AAAAA/9sAAAAT/+gAAAAAAAAAAP/Y/+UAAP++/74AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/7r/2QAAAAAAAP/kAAAAAAAA"
+    "AAAAAAAAAAAAAP/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/a/8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/rAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/0f+0AAAAAAAAAAAAAP/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/7QAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAD/6QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/tAAAAAAAAAAD/7f/IAAAAAAAVAAAAAAAAAAAAAAAAAAD/7QAAAA"
+    "AAAAAAABgAAAAAAAAAAAAAAAAAAAAAAAD/5AAAAAAAAP/kAAAAAAAAAAAAAAAAAAAAAP/k/+QAAAAAAAAAAP+q/9r/x/++/8cAAP/a/74AAAAA"
+    "AAD/vQAWABMAAAAA/6r/0f+0/77/2gAA/8cAAP/tAAAAAP+rABMAAAAAAAAAAP/rAAAAEv/tAAAAAAAAAAAAAAAA/+0AAP/wAAAAAAAAAAAAAA"
+    "AAAAAAAP/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKgAAAAAAAAAAAAD/6wAA/+EAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "HAAAAAAAAAAA/9sAAAAcAAD/7QAAAAAAAP/aAAAAAP+Y/6sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/9H/5AAAAAEAhgAPABEAEgATAB"
+    "cAGgAdACAAIgAjACcAKAArAC0ALgAwADUANgA5ADsAPAA9AD4AQQBCAEoASwBNAE4AUgCDAIUAlgCwALUAtgC6ALsAvAC9AL4AvwDAAMEAwgDD"
+    "AMQAxQDGAMcAyADJAMoAywDMAM0AzgDPANAA0QDSANMA1ADVANYA1wDdAN4A3wDgAOEA4gDjAOQA5QDmAOcA7QDuAO8A8ADxAPIA9AD1APYA9w"
+    "D4AQMBBAEFAQYBBwEIAQkBCgELAQwBDQEOAREBEwEVARYBFwEYARoBHgEgASIBJAEmAScBKAEpASoBNAE1ATcBOQE6ATwBPgE/AUABQQFFAUYB"
+    "SAFKAUsBagFsAW4AAgBbAA8ADwAEABEAEQALABIAEgADABMAEwACABcAFwAGABoAGgAWAB0AHQADACAAIAASACIAIgAQACMAIwAKACcAJwARAC"
+    "gAKAAPACsAKwAJAC0ALQABAC4ALgAVADkAOQAXADsAOwAHADwAPAAOAD0APQAFAD4APgANAEEAQQANAEIAQgAMAEoASgATAEsASwAIAE0ATQAT"
+    "AE4ATgAIAFIAUgAIAIMAgwAIAIUAhQAIAJYAlgACALAAsAAWALUAtQABALYAtgADALoAugACALsAuwABALwAwgAEAMoAygALAMsAywAJAMwAzw"
+    "ACANAA0wABANQA1wAGAN0A4QADAOIA5QAKAOYA5gARAO0A8AAFAPEA8gANAPQA9AAHAPUA9QARAPYA9gAPAPcA9wAMAPgA+AADAQMBAwAEAQUB"
+    "BQAEAQcBBwACAQgBCAABAQkBCQACAQoBCgABAQsBCwACAQwBDAABAQ0BDQACAQ4BDgABAREBEQAGARMBEwAGARUBFQALARYBFgAJARcBFwALAR"
+    "gBGAAJARoBGgAHAR4BHgAFASABIAAFASIBIgAFAScBJwAPASgBKAAMASkBKQAPASoBKgAMATQBNAAQATUBNQAUATcBNwAOAToBOgASATwBPAAS"
+    "AT4BPgADAT8BPwAVAUABQAADAUEBQQAUAUUBRQALAUYBRgAJAUgBSAAHAUoBSwAQAWoBagAHAWwBbAAOAW4BbgAOAAIAUgAPAA8ABAARABEAAg"
+    "AVABUAAgAdAB0AAgAfAB8AAgAiACIADQAnACcADgAoACgADwApACkAAwArAC0AAQAvAC8ADAAxADEABgA2ADYACAA3ADcAAQA5ADkAAQA7ADsA"
+    "BwA8ADwACwA9AD0ABQA+AD4ACgBBAEEACgBCAEIACQCyALIAAQC1ALUAAwC2ALYAAQC6ALoAAgC7ALsAAQC8AMIABADDAMkAAwDKAMoAAgDLAM"
+    "sAAQDQANMAAQDYANsABgDdAOEAAgDmAOYADgDnAOcACADoAOwAAQDtAPAABQDxAPIACgD0APQABwD1APUADgD2APYADwD3APcACQEDAQMABAEE"
+    "AQQAAwEFAQUABAEGAQYAAwEIAQgAAQEKAQoAAQEMAQwAAQEOAQ4AAQESARIABgEUARQABgEVARUAAgEWARYAAQEXARcAAgEYARgAAQEaARoABw"
+    "EcARwABQEeAR4ABQEgASAABQEiASIABQEkASQACAEmASYACAEoASgACQEqASoACQEtAS0AAgEuAS4ADAEvAS8AAgEwATEADAE0ATQADQE3ATcA"
+    "CwE5ATkACAE/AT8AAQFBAUEAAQFEAUUAAgFGAUYAAQFIAUgABwFKAUsADQFiAWIABgFqAWoABwFsAWwACwFuAW4ACwAEAAAAAQAIAAEADAA0AA"
+    "QAtgEwAAIABgFMAU8AAAFRAVsABAFeAWEADwFjAWQAEwFmAWkAFQFvAXAAGQACABUADwAPAAAAEQATAAEAFQAXAAQAGQAaAAcAHAAdAAkAIAAj"
+    "AAsAJwApAA8AKwAtABIALwAwABUAMwA3ABcAOgA9ABwAQQBCACAAvAD4ACIBAwETAF8BFQEhAHABIwErAH0BLQE+AIYBQAFLAJgBYgFiAKQBag"
+    "FqAKUBbAFuAKYAGwAAC0IAAAtIAAALTgAAC1QAAAtaAAEAbgAAC2AAAgqEAAALWgAAC2AAAgqKAAALZgAAC2wAAAtyAAALeAAAC34AAAuEAAAL"
+    "igAAC5AAAAuWAAAMPAADAHQAAwB0AAALnAAAC6IAAAuoAAALrgABAAACmwABAJ0AAACpBwYAAAcMBxIF7AAACXwAAAVKAAAJOgAABzwAAAdOB1"
+    "QJagAACIwAAAgUAAAIIAAAB6IAAAeoB64JUgAABVAAAAjUCNoI4AAACOwAAAg+AAAFVgdsB3IHeAVcAAAJFgAACZoAAAfSAAAJpgAACLwAAAgU"
+    "CBoIIAgmCZoAAAfSAAAHPAAACGIAAAcYAAAHHgckBfgAAAmIAAAJQAlGCUwAAAdCAAAJiAdgCJ4AAAiYAAAFYgAAB64AAAleAAAFaAAACMIIyA"
+    "jOAAAFbgAABXQAAAj4AAAISgAABXoHhAeKB5AFgAAACSIAAAnEAAAIbgAACuAJ1gjmAAAFhggCCAgIDgWMAAAG3AAABZIAAAhuAAAFmAAABwwH"
+    "EgWeAAAHDAcSBaQAAAcMBxIFqgAABwwHEgWwAAAHDAcSBbYAAAcMBxIFvAAABwwHEgXCAAAHHgckBcgAAAceByQFzgAABx4HJAXUAAAHHgckBd"
+    "oAAAceByQF4AAABx4HJAXmAAAHHgckBewAAAXyAAAF+AAABf4AAAYEAAAHTgdUCFAAAAdOB1QGCgAAB04HVAYQAAAHTgdUBtAAAAmIB2AGFgAA"
+    "CYgHYAYcAAAJiAdgBiIAAAmIB2AGKAAAB6gHrgYuAAAHqAeuBjQAAAeoB64GOgAAB6gHrgZAAAAJuAm+BkYAAAm4Cb4GTAAACbgJvgZSAAAJuA"
+    "m+BlgAAAg+AAAGXgdsB3IHeAZkB2wHcgd4BmoHbAdyB3gGcAdsB3IHeAZ2B2wHcgd4BnwIGgggCCYGgggaCCAIJgaICBoIIAgmBo4IGgggCCYH"
+    "zAAAB9IAAAaUAAAISgAABpoHhAeKB5AGoAeEB4oHkAamB4QHigeQBqwHhAeKB5AGsgeEB4oHkAa4CAIICAgOBr4IAggICA4GxAgCCAgIDgbKCA"
+    "IICAgOBtAAAAbcAAAG1gAABtwAAAbiAAAH0gAABugAAAhuAAAG7gAAB9IAAAdIAAAIYgAABvQAAAhuAAAJKAAACS4AAAb6AAAHDAcSBwAAAAce"
+    "ByQHBgAABwwHEgcYAAAHHgckByoAAAdOB1QHMAAACYgHYAhcAAAHTgdUBzYAAAmIB2AHPAAAB04HVAdCAAAJiAdgB0gAAAdOB1QHWgAACYgHYA"
+    "dmB2wHcgd4B34HhAeKB5AHlgAAB6gHrgecAAAJuAm+B6IAAAeoB64HtAAACXwAAAe6AAAJiAAAB8AAAAl8AAAHxgAACYgAAAfMAAAH0gAAB9gA"
+    "AAhuAAAH3ggaCCAIJgfkCAIICAgOB+oIGgggCCYH8AgCCAgIDgf2CBoIIAgmB/wIAggICA4IFAgaCCAIJggsAAAIPgAACDIAAAhKAAAIOAAACD"
+    "4AAAhEAAAISgAACFAAAAhiAAAIVgAACG4AAAhcAAAIYgAACGgAAAhuAAAIdAAACIwAAAh6AAAIjAAACIAAAAiYAAAIhgAACIwAAAiSAAAImAAA"
+    "CJ4AAAikAAAI1AjaCKoAAAjCCMgIsAAACLYAAAi8AAAIwgjICM4AAAjUCNoI4AAACuAJ1gjmAAAI7AAACPIAAAj4AAAI/gAACQQAAAkWAAAJCg"
+    "AACSIAAAkQAAAJFgAACRwAAAkiAAAJKAAACS4AAAk0AAAJOgAACUAJRglMAAAJUgAACVgAAAleAAAJZAAACWoAAAlwAAAJdgAACXwAAAmCAAAJ"
+    "iAAACZoAAAmOAAAJxAAACZQAAAmaAAAJoAAACaYAAAmsAAAJpgAACawAAAmyAAAJuAm+CcQAAAnKAAAK4AnWCdAAAArgCdYJ3AAACuAJ1gncAA"
+    "AAAQFHApwAAQE6AAAAAQFsApwAAQEvApwAAQERAxwAAQD7AAAAAQGlAfAAAQGlAAAAAQEUAfAAAQDHAfAAAQELAfAAAQDcAfAAAQDtAfAAAQE5"
+    "A2MAAQE5A1UAAQE5A08AAQE5AxQAAQEWA2AAAQFVA2AAAQE5Az0AAQEHApwAAQDsAsMAAQEHArcAAQEHAqkAAQEHArkAAQEHAwkAAQEpAsMAAQ"
+    "FhApwAAQFg/0sAAQETAfAAAQES/0sAAQENA2AAAQEwA2MAAQEwA08AAQE7AsMAAQEZArcAAQEZArkAAQCsA2AAAQDrA2AAAQDPA2MAAQDPA08A"
+    "AQBrAsMAAQCoAsMAAQCGArcAAQCGArkAAQFqA1UAAQFJA2AAAQGIA2AAAQFsA2MAAQFsA1UAAQFsA08AAQE2A2AAAQF1A2AAAQFZA2MAAQFZA0"
+    "8AAQEgAqkAAQD5AsMAAQE2AsMAAQEUArcAAQEUAqkAAQEUArkAAQDwAsMAAQEtAsMAAQELArcAAQELArkAAQD+AsMAAQDcArkAAQDXAAAAAQEq"
+    "A10AAQDwArEAAQEqA08AAQDtArEAAQE5A10AAQEHArEAAQE5ApwAAQE5AAAAAQJnAAAAAQEHAfAAAQEHAAAAAQHbAAAAAQEwAz0AAQEZApwAAQ"
+    "EZAroAAQEwApwAAQEZAfAAAQEwA10AAQEcAAAAAQH6AAAAAQEZArEAAQFtAAAAAQGUA3AAAQLDApwAAQFsAAAAAQKOAAoAAQE8AsQAAQIUAfAA"
+    "AQEUAAAAAQHxAAoAAQDPAz0AAQCGApwAAQDPApwAAQDPAAAAAQERAAAAAQF9A2AAAQE1AsMAAQFhA2YAAQETAroAAQFGA2AAAQEqAAAAAQESAs"
+    "MAAQFZAz0AAQELApwAAQFZA0YAAQELAwkAAQGBA3AAAQEzAsQAAQIEAfAAAQEMAAAAAQHVAAAAAQFZApwAAQKeApwAAQFZAAAAAQGrAAAAAQGG"
+    "A2AAAQFCAsMAAQFqA10AAQE3AAAAAQEgArEAAQEBAAAAAQFMA2AAAQEPAsMAAQEwA2YAAQEwAAAAAQDtAroAAQDmAAAAAQFjApwAAQFnA10AAQ"
+    "EMArEAAQFnA2YAAQFjAAAAAQEMAroAAQEY/wUAAQEMAfAAAQFFAwUAAQEn/wYAAQCH/wYAAQEXA10AAQEXAAAAAQB1AqgAAQCxApoAAQCRAAAA"
+    "AQEOApwAAQEhApwAAQExAAAAAQC3AAAAAQFqApwAAQEt/wYAAQEgAfAAAQD3/wYAAQFLA2AAAQDpAsMAAQEvA10AAQE1AAAAAQDHArEAAQBxAA"
+    "AAAQFuApwAAQF4AAAAAQFHA10AAQFRAAAAAQEaAxwAAQIJApoAAQEaAAAAAQE6ApwAAQEw/wYAAQD1AxwAAQDx/wYAAQFnApwAAQFZ/wYAAQFh"
+    "A10AAQFcAAAAAQETArEAAQEOAAAAAQEu/0sAAQDq/0sAAQEqApwAAQEg/wYAAQEXApwAAQEN/wYAAQCGAfAAAQCLAAAAAQD6AAoAAQDwAfAAAQ"
+    "Dc/wYAAQC7/0sAAQDcAtEAAQCt/wYABgAQAAEACgAAAAEADAAMAAEAFAAqAAEAAgFUAVcAAgAAAAoAAAAQAAEAWQAAAAEAWgAAAAIABgAMAAEA"
+    "Xf9LAAEAUP8GAAYAEAABAAoAAQABAAwADAABADwBCAABABYBTAFNAU4BTwFRAVMBVQFWAVgBWQFaAVsBXgFfAWABYQFjAWQBaAFpAW8BcAAWAA"
+    "AAWgAAAGAAAABmAAAAbAAAAHIAAAB4AAAAcgAAAHgAAAB+AAAAhAAAAIoAAACQAAAAlgAAAJwAAACiAAAAqAAAAK4AAAFUAAAAtAAAALoAAADA"
+    "AAAAxgABAC8B8AABADoCnAABAJMB8AABAJMCnAABAKIB8AABAKICnAABAKAB8AABAKACnAABADYB8AABADYCnAABAGwB8AABAHoCnAABAHIB8A"
+    "ABAHICnAABAIoB8AABAG0B8AABAG0CnAABAKUB8AABAKUCnAAWAHAALgA0ADoAQABGAEwAUgBYAF4AZABqAHAAdgB8AIIAiACOAJQAmgCgAKYA"
+    "AQBWA2AAAQCTArEAAQCTA10AAQCiArEAAQCiA10AAQCiArcAAQCiA2MAAQCgArkAAQCgA08AAQA2AroAAQA2A2YAAQBRAsMAAQBXA2AAAQCaAs"
+    "QAAQCaA3AAAQCKApwAAQCKAz0AAQBtAwkAAQBtA0YAAQClAqkAAQClA1UAAAABAAAACgBKALwAA0RGTFQAFGdyZWsAFGxhdG4AGAAOAAAACgAB"
+    "TU9MIAAgAAD//wAIAAAAAQACAAMABQAGAAcACAAA//8AAQAEAAlhYWx0ADhjYXNlAEBjY21wAEZmcmFjAE5sb2NsAFRvcmRuAFpwbnVtAGBzdX"
+    "BzAGZ0bnVtAGwAAAACAAAAAQAAAAEADwAAAAIAAgAFAAAAAQAKAAAAAQAIAAAAAQALAAAAAQANAAAAAQAJAAAAAQAOABAAIgDEAPICQgJCAogD"
+    "4APgAtIC9AMUA1ADjgOwA8gD4AABAAAAAQAIAAIATgAkAPkA/gD/AQABAQECAFcAZgBXAGYABQAGAAcACAAJAAoACwAMAA0ADgFJAWoBSwFNAU"
+    "8BUwFWAVkBWwFfAWEBZAFnAWkBbgFwAAEAJAAFAAoACwAMAA0ADgAPAB0AKQA3APkA+gD7APwA/QD+AP8BAAEBAQIBRwFIAUoBTAFOAVEBVQFY"
+    "AVoBXgFgAWMBZgFoAW0BbwADAAAAAQAIAAECPgAEAA4AFAAaACAAAgBlAPoAAgBeAPsAAgBfAPwAAgD9AV0ABgAAAAQADgAgAFwAbgADAAAAAQ"
+    "AmAAEANAABAAAAAwADAAAAAQAUAAIAGgAiAAEAAAAEAAEAAQAxAAEAAgFUAWYAAQALAUwBTgFRAVUBWAFaAV4BYAFjAWgBbwADAAECuAABArgA"
+    "AAABAAAAAwADAAEAEgABAqYAAAABAAAABAABAGYADwAQABEAEgATABQAFQAWABcAGAAZABoAGwAcAB0AHgAfACAAIQAiACMAJAAlACYAJwAoAJ"
+    "YApACnALAAswC0ALoAvAC9AL4AvwDAAMEAwgDKAMwAzQDOAM8A1ADVANYA1wDcAN0A3gDfAOAA4QDiAOMA5ADlAOYA8wD1APYA+AEDAQUBBwEJ"
+    "AQsBDQEPAREBEwEVARcBGQEbAR0BHwEhASMBJQEnASkBKwEtAS8BMgE0ATYBOAE6ATwBPgFAAUIBRAFFAUcBSQFKAUsAAQAAAAEACAACACAADQ"
+    "FiAU0BTwFTAVYBWQFbAV8BYQFkAWcBaQFwAAEADQAxAUwBTgFRAVUBWAFaAV4BYAFjAWYBaAFvAAYAAAACAAoAHAADAAAAAQF0AAEAJAABAAAA"
+    "BgADAAEAEgABAWIAAAABAAAABwABAAwBTQFPAVMBVgFZAVsBXwFhAWQBZwFpAXAAAQAAAAEACAACAA4ABAFJAWoBSwFuAAEABAFHAUgBSgFtAA"
+    "EAAAABAAgAAgAOAAQAZQBeAF8BXQACAAEABgAJAAAABAAAAAEACAABACwAAgAKACAAAgAGAA4AaAADAIYACQBpAAMAhgAHAAEABABqAAMAhgAJ"
+    "AAEAAgAGAAgABgAAAAIACgAkAAMAAQB8AAEAEgAAAAEAAAAMAAEAAgAPACkAAwABAGIAAQASAAAAAQAAAAwAAQACAB0ANwABAAAAAQAIAAIADg"
+    "AEAFcAZgBXAGYAAQAEAA8AHQApADcAAQAAAAEACAABAAb/DAACAAEA+QECAAAAAQAAAAEACAABAAYA9AACAAEABQAOAAAAAQAAAAEACAACAB4A"
+    "DAFNAU8BUwFWAVkBWwFfAWEBZAFnAWkBcAABAAwBTAFOAVEBVQFYAVoBXgFgAWMBZgFoAW8AAAAAAAEAAAAA"
+)
+ATKINSON_BOLD_B64 = (
+    "AAEAAAASAQAABAAgRFNJRwAAAAEAANfQAAAACEdERUYmIiVoAACvOAAAAPhHUE9To3iHPAAAsDAAACK+R1NVQs2+72cAANLwAAAE3k9TLzKCyC"
+    "DAAAABqAAAAGBjbWFwMF4gUgAAB8wAAAOOY3Z0IBZXCxoAABooAAAAbGZwZ21iLv99AAALXAAADgxnYXNwAAAAEAAArzAAAAAIZ2x5ZiskzcIA"
+    "AB14AACF6GhlYWQdYvnWAAABLAAAADZoaGVhCNkEMgAAAWQAAAAkaG10ePFILJoAAAIIAAAFwmxvY2H+tR6AAAAalAAAAuRtYXhwAs4PEAAAAY"
+    "gAAAAgbmFtZW1okl8AAKNgAAAEjnBvc3S6e2pLAACn8AAAB0BwcmVwWrHfOwAAGWgAAAC9AAEAAAABAYnWA5APXw889QAPA+gAAAAA3G3PNQAA"
+    "AADcsOWS/7r/BQVmA54AAQAGAAIAAAAAAAAAAQAAA7b+3gAABX7/uv5lBWYAAQAAAAAAAAAAAAAAAAAAAXAAAQAAAXEAWAAHAFIABAACACoAVw"
+    "CNAAAAmA4MAAIAAQAEAjYCvAAFAAACigK7AAAAjAKKArsAAAHfADEBAgAAAAAAAAAAAAAAAIAAAO8AACBLAAAAAAAAAABOT05FAKAADSXKA7b+"
+    "3gAAA7YBIiAAAAMAAAAAAfACnAAAACAAAwIPADICWAAAAAAAAAFAAAABQAAAAowALQHAAC8CSgAiAl0AIQJyABcCZAApAngAMwIfAA8CcQAmAj"
+    "EAJgKyAAUCfwAsAqEAIwKuACwCRAAsAiAALALPACMCpwAsAcoAOQIwAAUCkwAsAhkALANKACwCvAAsAvwAIwJyACwDDQAjAo4ALAJrABkCaQAP"
+    "ApcALAKQAAoDcwAKArsACgKvAAoCbQAgAikAGAJUADICCAAYAlQAGAI2ABgBbwAFAlUAGAI8ADIBOwAYAQP/ugI3ADIBOgAyA3YAMgI8ADICPQ"
+    "AYAlQAMgJZABgBdAAyAhYAFQF7AA0COgAyAg4AAALTAAACFQAAAgYAAAIEAB4B0wAlAdMAJQF1ADkAyQAeAScADwEnACUBFQApARUAKQEVACkB"
+    "8gApAfIAKQHyACkCUgApAlIAKQG2ADUDIwApBX4AGAGUACkBlAApAnAADwGLADUCnQA1AmoANQMeADUBlQA1AZQAKAJqADUBlwA1AZ0ANQE6AD"
+    "UCOgAyAgMAGAEtADUBQQBJASMANQGZADkCnQA1A1UANQNYADUDvwA1Aj0AKAJqADUCPQAoAmYAKALyACMA8wAYAPMAGAFNACwBugAPAU0AIQJN"
+    "ADUBrgAKAToANQEbACwBmgAoAw8AGAJrABkD0QAYAr4AGADeACgBbgAjAW4AIwGyADICagA1APMAGAF2ABgA8wAYAboADwFyABgA6gAsAXIAIg"
+    "IVACgBGwAsAggAGAJpADICVAA1Aq8ACgDYACwCQgAVAcQAOwMeADUCZgAyAm0ALAP4AAUBeQAPAeYAKQIUACkCUgApAlIAKQJSACkCXwApAmkA"
+    "KQJSACkCiwAPARUAKQLFACkC7QApApAAIwJcACkCVQApAssAKQJmACkCcgANAeoAJQG8ACUB/AApA0oAKQOnACkB+AApAkoADQFCAAUCPQAYAv"
+    "sAIwJnACwDcwAYAk0AGAJUADICGwApAlIAKQQlACMDqQAYArIABQKyAAUCsgAFArIABQKyAAUCsgAFArIABQIpABgCKQAYAikAGAIpABgCKQAY"
+    "AikAGAIpABgCoQAjAggAGAJEACwCRAAsAkQALAJEACwCNgAYAjYAGAI2ABgCNgAYAcoAOQHKADkBygAiAcoAOQEtABYBLQAYAS3/3AEt//oCvA"
+    "AsAvwAIwL8ACMC/AAjAvwAIwL8ACMClwAsApcALAKXACwClwAsAq8ACgI8ADICPQAYAj0AGAI9ABgCPQAYAj0AGAI6ADICOgAyAjoAMgI6ADIC"
+    "BgAAAgYAAAJrABkCFgAVAq8ACgJtACACBAAeAwUADQJ4AB4CeABlAngAPAJ4ADgCeAAgAngANgJ4ADMCeABCAngAKQJ4AE0CsgAFAikAGAKyAA"
+    "UCKQAYAkQALAI2ABgCRAAsAjYAGAJEACwCNgAYAkQALAI2ABgC/AAjAj0AGAHKADkBLQALAcoAOQE7ABgCoQAjAggAGAKhACMCCAAYAmsAGQIW"
+    "ABUClwAsAjoAMgKXACwCOgAyApcALAI6ADIClwAsAjsAMgK8ACwCPAAyArwALAI8ADICbQAgAgQAHgJtACACBAAeAuQADwJ1AA0CzwAjAlUAGA"
+    "LPACMCVQAYAlUAGAIZACwBOgAiAmkADwFKADICGQAsAXsADQK8ACwCPAAyAo4ALAF0ADICjgAsAXQAGAMFAA0CeAAYAq4ALAJvABgCkwAsAjcA"
+    "MgLPACMCoQAjAggAGAJrABkCFgAVAmsAGQJpAA8CaQAPAAAAAAAAAAAAAAAAAAAAAACvABQAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAKhAAUBwAA3AAAAAAAAAAAAAAAAAAAAAAEtABgAAAAAAAAAAAJPADIAAAAAAAAAAAAAAAAAAAAAAhYAFQFeABgBewAN"
+    "AXsADQF7AA0AAAAAAAAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQDegAAAIYAgAAGAAYADQAgAC8AOQBAAFoAYAB6AH4AoACpALUAvgEHARMBGw"
+    "EjAScBKwEvATEBNwE+AUgBVQFbAWUBawFzAX4BkgIbAscC3QMEAwgDDAMoA5QDqQO8A8AgFCAaIB4gIiAmIDAgOiBEIHQgrCETISIhLiICIg8i"
+    "EiIVIhoiHiIrIkgiYCJlJcr//wAAAA0AIAAhADAAOgBBAFsAYQB7AKAAoQCqALYAvwEKARYBHgEmASoBLgExATYBOwFBAVABWAFeAWoBbgF4AZ"
+    "ICGALGAtgDAAMGAwoDJgOUA6kDvAPAIBMgGCAcICAgJiAwIDkgRCB0IKwhEyEiIS4iAiIPIhEiFSIZIh4iKyJIImAiZCXK////9f/jAFf/1QAA"
+    "/84AF//IAAz/ZP/qAAD/rAAAAAD/8wAAAAX/5//lADEADAAAAAAAAAAAAAD/sf+vAAD/BQAA/X0AAAAAAAAAAAAA/RP8+/yl/OngmeAx4DDgL+"
+    "As4CPgG+AS4OngsN+c34zfd96k3pnejd6L3ojehd5t3lHeOt432tMAAQAAAAAAAAAAAH4AAAAAAAAAAAAAAAAAfgAAAJIBIgAAATIAAAAAAAAA"
+    "AAAAATIBOAFGAVABVgAAAAABYAAAAWoAAAFuAXgBgAGEAYgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAHAAcQBrAGwAbQBuAG8AVwBYAFkBawBaAFsAXABdAF4AXwBgAWUAlADAAMEAvAC9AL4AvwCWAMoAzADNAM4AzwDUANUA1gDX"
+    "APgA3ADdAN4A3wDgAOEAuACzAOIA4wDkAOUA5gC0AJUAxADJAMUAxgDHAMgAtQDLANAA0QDSANMA2ADZANoA2wC2AOcA6ADpAOoA6wDsALkAsg"
+    "DtAO4A7wDwAPEAtwDyAMIAwwEDAQQBBQEGARUBFgEXARgBRQFGAUABQQE+AT8BBwEIAS0BLgEvATABRAExATIBMwE2ATUAsACxASMBJAE4ATkB"
+    "JQEmAQ8BEAC6ALsBOgE7ATwBPQEZARoBRwFIAPMA9AFKAW0BNAE3APUBJwEoASkBKgD2APcBSQFqAUsBbgBFAEYARwBIAKsAqgFeAUwBVQFvAW"
+    "MBTgFaAVgBaAFgAVEBVwFUAWYAALAALCCwAFVYRVkgIEu4AA5RS7AGU1pYsDQbsChZYGYgilVYsAIlYbkIAAgAY2MjYhshIbAAWbAAQyNEsgAB"
+    "AENgQi2wASywIGBmLbACLCMhIyEtsAMsIGSzAxQVAEJDsBNDIGBgQrECFENCsSUDQ7ACQ1R4ILAMI7ACQ0NhZLAEUHiyAgICQ2BCsCFlHCGwAk"
+    "NDsg4VAUIcILACQyNCshMBE0NgQiOwAFBYZVmyFgECQ2BCLbAELLADK7AVQ1gjISMhsBZDQyOwAFBYZVkbIGQgsMBQsAQmWrIoAQ1DRWNFsAZF"
+    "WCGwAyVZUltYISMhG4pYILBQUFghsEBZGyCwOFBYIbA4WVkgsQENQ0VjRWFksChQWCGxAQ1DRWNFILAwUFghsDBZGyCwwFBYIGYgiophILAKUF"
+    "hgGyCwIFBYIbAKYBsgsDZQWCGwNmAbYFlZWRuwAiWwDENjsABSWLAAS7AKUFghsAxDG0uwHlBYIbAeS2G4EABjsAxDY7gFAGJZWWRhWbABK1lZ"
+    "I7AAUFhlWVkgZLAWQyNCWS2wBSwgRSCwBCVhZCCwB0NQWLAHI0KwCCNCGyEhWbABYC2wBiwjISMhsAMrIGSxB2JCILAII0KwBkVYG7EBDUNFY7"
+    "EBDUOwA2BFY7AFKiEgsAhDIIogirABK7EwBSWwBCZRWGBQG2FSWVgjWSFZILBAU1iwASsbIbBAWSOwAFBYZVktsAcssAlDK7IAAgBDYEItsAgs"
+    "sAkjQiMgsAAjQmGwAmJmsAFjsAFgsAcqLbAJLCAgRSCwDkNjuAQAYiCwAFBYsEBgWWawAWNgRLABYC2wCiyyCQ4AQ0VCKiGyAAEAQ2BCLbALLL"
+    "AAQyNEsgABAENgQi2wDCwgIEUgsAErI7AAQ7AEJWAgRYojYSBkILAgUFghsAAbsDBQWLAgG7BAWVkjsABQWGVZsAMlI2FERLABYC2wDSwgIEUg"
+    "sAErI7AAQ7AEJWAgRYojYSBksCRQWLAAG7BAWSOwAFBYZVmwAyUjYUREsAFgLbAOLCCwACNCsw0MAANFUFghGyMhWSohLbAPLLECAkWwZGFELb"
+    "AQLLABYCAgsA9DSrAAUFggsA8jQlmwEENKsABSWCCwECNCWS2wESwgsBBiZrABYyC4BABjiiNhsBFDYCCKYCCwESNCIy2wEixLVFixBGREWSSw"
+    "DWUjeC2wEyxLUVhLU1ixBGREWRshWSSwE2UjeC2wFCyxABJDVVixEhJDsAFhQrARK1mwAEOwAiVCsQ8CJUKxEAIlQrABFiMgsAMlUFixAQBDYL"
+    "AEJUKKiiCKI2GwECohI7ABYSCKI2GwECohG7EBAENgsAIlQrACJWGwECohWbAPQ0ewEENHYLACYiCwAFBYsEBgWWawAWMgsA5DY7gEAGIgsABQ"
+    "WLBAYFlmsAFjYLEAABMjRLABQ7AAPrIBAQFDYEItsBUsALEAAkVUWLASI0IgRbAOI0KwDSOwA2BCIGC3GBgBABEAEwBCQkKKYCCwFCNCsAFhsR"
+    "QIK7CLKxsiWS2wFiyxABUrLbAXLLEBFSstsBgssQIVKy2wGSyxAxUrLbAaLLEEFSstsBsssQUVKy2wHCyxBhUrLbAdLLEHFSstsB4ssQgVKy2w"
+    "HyyxCRUrLbArLCMgsBBiZrABY7AGYEtUWCMgLrABXRshIVktsCwsIyCwEGJmsAFjsBZgS1RYIyAusAFxGyEhWS2wLSwjILAQYmawAWOwJmBLVF"
+    "gjIC6wAXIbISFZLbAgLACwDyuxAAJFVFiwEiNCIEWwDiNCsA0jsANgQiBgsAFhtRgYAQARAEJCimCxFAgrsIsrGyJZLbAhLLEAICstsCIssQEg"
+    "Ky2wIyyxAiArLbAkLLEDICstsCUssQQgKy2wJiyxBSArLbAnLLEGICstsCgssQcgKy2wKSyxCCArLbAqLLEJICstsC4sIDywAWAtsC8sIGCwGG"
+    "AgQyOwAWBDsAIlYbABYLAuKiEtsDAssC8rsC8qLbAxLCAgRyAgsA5DY7gEAGIgsABQWLBAYFlmsAFjYCNhOCMgilVYIEcgILAOQ2O4BABiILAA"
+    "UFiwQGBZZrABY2AjYTgbIVktsDIsALEAAkVUWLEOBkVCsAEWsDEqsQUBFUVYMFkbIlktsDMsALAPK7EAAkVUWLEOBkVCsAEWsDEqsQUBFUVYMF"
+    "kbIlktsDQsIDWwAWAtsDUsALEOBkVCsAFFY7gEAGIgsABQWLBAYFlmsAFjsAErsA5DY7gEAGIgsABQWLBAYFlmsAFjsAErsAAWtAAAAAAARD4j"
+    "OLE0ARUqIS2wNiwgPCBHILAOQ2O4BABiILAAUFiwQGBZZrABY2CwAENhOC2wNywuFzwtsDgsIDwgRyCwDkNjuAQAYiCwAFBYsEBgWWawAWNgsA"
+    "BDYbABQ2M4LbA5LLECABYlIC4gR7AAI0KwAiVJiopHI0cjYSBYYhshWbABI0KyOAEBFRQqLbA6LLAAFrAXI0KwBCWwBCVHI0cjYbEMAEKwC0Mr"
+    "ZYouIyAgPIo4LbA7LLAAFrAXI0KwBCWwBCUgLkcjRyNhILAGI0KxDABCsAtDKyCwYFBYILBAUVizBCAFIBuzBCYFGllCQiMgsApDIIojRyNHI2"
+    "EjRmCwBkOwAmIgsABQWLBAYFlmsAFjYCCwASsgiophILAEQ2BkI7AFQ2FkUFiwBENhG7AFQ2BZsAMlsAJiILAAUFiwQGBZZrABY2EjICCwBCYj"
+    "RmE4GyOwCkNGsAIlsApDRyNHI2FgILAGQ7ACYiCwAFBYsEBgWWawAWNgIyCwASsjsAZDYLABK7AFJWGwBSWwAmIgsABQWLBAYFlmsAFjsAQmYS"
+    "CwBCVgZCOwAyVgZFBYIRsjIVkjICCwBCYjRmE4WS2wPCywABawFyNCICAgsAUmIC5HI0cjYSM8OC2wPSywABawFyNCILAKI0IgICBGI0ewASsj"
+    "YTgtsD4ssAAWsBcjQrADJbACJUcjRyNhsABUWC4gPCMhG7ACJbACJUcjRyNhILAFJbAEJUcjRyNhsAYlsAUlSbACJWG5CAAIAGNjIyBYYhshWW"
+    "O4BABiILAAUFiwQGBZZrABY2AjLiMgIDyKOCMhWS2wPyywABawFyNCILAKQyAuRyNHI2EgYLAgYGawAmIgsABQWLBAYFlmsAFjIyAgPIo4LbBA"
+    "LCMgLkawAiVGsBdDWFAbUllYIDxZLrEwARQrLbBBLCMgLkawAiVGsBdDWFIbUFlYIDxZLrEwARQrLbBCLCMgLkawAiVGsBdDWFAbUllYIDxZIy"
+    "AuRrACJUawF0NYUhtQWVggPFkusTABFCstsEMssDorIyAuRrACJUawF0NYUBtSWVggPFkusTABFCstsEQssDsriiAgPLAGI0KKOCMgLkawAiVG"
+    "sBdDWFAbUllYIDxZLrEwARQrsAZDLrAwKy2wRSywABawBCWwBCYgICBGI0dhsAwjQi5HI0cjYbALQysjIDwgLiM4sTABFCstsEYssQoEJUKwAB"
+    "awBCWwBCUgLkcjRyNhILAGI0KxDABCsAtDKyCwYFBYILBAUVizBCAFIBuzBCYFGllCQiMgR7AGQ7ACYiCwAFBYsEBgWWawAWNgILABKyCKimEg"
+    "sARDYGQjsAVDYWRQWLAEQ2EbsAVDYFmwAyWwAmIgsABQWLBAYFlmsAFjYbACJUZhOCMgPCM4GyEgIEYjR7ABKyNhOCFZsTABFCstsEcssQA6Ky"
+    "6xMAEUKy2wSCyxADsrISMgIDywBiNCIzixMAEUK7AGQy6wMCstsEkssAAVIEewACNCsgABARUUEy6wNiotsEossAAVIEewACNCsgABARUUEy6w"
+    "NiotsEsssQABFBOwNyotsEwssDkqLbBNLLAAFkUjIC4gRoojYTixMAEUKy2wTiywCiNCsE0rLbBPLLIAAEYrLbBQLLIAAUYrLbBRLLIBAEYrLb"
+    "BSLLIBAUYrLbBTLLIAAEcrLbBULLIAAUcrLbBVLLIBAEcrLbBWLLIBAUcrLbBXLLMAAABDKy2wWCyzAAEAQystsFksswEAAEMrLbBaLLMBAQBD"
+    "Ky2wWyyzAAABQystsFwsswABAUMrLbBdLLMBAAFDKy2wXiyzAQEBQystsF8ssgAARSstsGAssgABRSstsGEssgEARSstsGIssgEBRSstsGMssg"
+    "AASCstsGQssgABSCstsGUssgEASCstsGYssgEBSCstsGcsswAAAEQrLbBoLLMAAQBEKy2waSyzAQAARCstsGosswEBAEQrLbBrLLMAAAFEKy2w"
+    "bCyzAAEBRCstsG0sswEAAUQrLbBuLLMBAQFEKy2wbyyxADwrLrEwARQrLbBwLLEAPCuwQCstsHEssQA8K7BBKy2wciywABaxADwrsEIrLbBzLL"
+    "EBPCuwQCstsHQssQE8K7BBKy2wdSywABaxATwrsEIrLbB2LLEAPSsusTABFCstsHcssQA9K7BAKy2weCyxAD0rsEErLbB5LLEAPSuwQistsHos"
+    "sQE9K7BAKy2weyyxAT0rsEErLbB8LLEBPSuwQistsH0ssQA+Ky6xMAEUKy2wfiyxAD4rsEArLbB/LLEAPiuwQSstsIAssQA+K7BCKy2wgSyxAT"
+    "4rsEArLbCCLLEBPiuwQSstsIMssQE+K7BCKy2whCyxAD8rLrEwARQrLbCFLLEAPyuwQCstsIYssQA/K7BBKy2whyyxAD8rsEIrLbCILLEBPyuw"
+    "QCstsIkssQE/K7BBKy2wiiyxAT8rsEIrLbCLLLILAANFUFiwBhuyBAIDRVgjIRshWVlCK7AIZbADJFB4sQUBFUVYMFktAEu4AMhSWLEBAY5ZsA"
+    "G5CAAIAGNwsQAHQrQAKxsDACqxAAdCtzAEIAgSBwMKKrEAB0K3NAIoBhkFAwoqsQAKQrwMQAhABMAAAwALKrEADUK8AEAAQABAAAMACyq5AAMA"
+    "AESxJAGIUViwQIhYuQADAGREsSgBiFFYuAgAiFi5AAMAAERZG7EnAYhRWLoIgAABBECIY1RYuQADAABEWVlZWVm3MgIiBhQFAw4quAH/hbAEjb"
+    "ECAESzBWQGAEREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAYABgAGAKoAAAB8AAA/14CqAAAAfAAAP9eAJsAmwB2AHYC"
+    "nAAAApwB8AAA/18CqP/0AvYB/v/0/1QAGAAYABgAGAMRAZMDEQGLAAAARABEAEQARABEAJIAuAD4AVwBkAHkAkYCagLYAyYDVAOmA+wEKARWBI"
+    "AE+AUiBUwFfgWsBcoF+AYgBmgGpAb8Bz4HngfAB/QIGAhICHQInAjKCUYJuAoCCnYKxgr8C54L1gwiDHYMogzKDSwNdA22DhwOqg7sD0QPfg/Q"
+    "D/QQJBBQEIQQsBDaEQQROBFiEaoR+hImElASiBLOExATYhOME8QT8BQ+FTQVVhV4FZQV9BYoFkoW2Bb4F0AXeBe2GBQYPhiOGMIY6BlUGXgZth"
+    "nqGkwa5BvSG+gcFBwqHIYdTB2KHd4eAh4eHkIeaB6IHrAe6B8OH2If0CCQIS4hSCFuIZQhwCHoIiAiPCJgInwi0CLqIzwjhCO+JAwkyiUyJXQl"
+    "niYeJl4m6idKJ8IoBChUKLgpJimYKcYp9CoQKkYqYip8KqIqzitEK5gr7ixKLG4slCzKLQQtZC2ALZwt5C48Lmouoi8KL3ovujCkMQ4xXjF6Mc"
+    "YyfjL4MwQzFjMoMzozRjNSM2QzcDN8M4gzlDOgM6wzuDPEM9Az3DPoM/Q0BjQSNB40KjQ2NEI0TjRaNGw0eDSENJA0nDSuNLo0xjTSNOQ09jUC"
+    "NQ41GjUsNTg1RDVQNVw1aDV0NYA1jDWYNaQ1sDW8Ncg12jXmNfg2CjYWNmI2ajaqNrI2ujbCNso20jbaNuI26jb8Nwg3FDcgNzI3PjdQN1w3aD"
+    "faN+w3+DgKOBY4KDg0OEA4TDhYOGQ4djiCOI44mjisOLg4yjjWOOg49DkAOV45ajl2OYg5lDmgOaw5vjnKOgw6UjpkOnA6gjqOOqI6rjq6Osw6"
+    "3jrwOwI7DjsaOyY7MjtEO1A7WDv8PA48IDwsPDg8RDxWPGI8bjx6PIY8kjyePMg88D0kPTI9Wj2EPaw9uj4mPlA+dj6iPuI+8D8aPyg/lD/GP+"
+    "5AFEBOQFxAekCaQKhBPkGOQeRCLEI6QkZCYkJuQnpChkLmQvQABQAyAAAB3QK8AAMABgAJAAwADwA2QDMPDAsKCQgHBwMCAUwAAAACAwACZwAD"
+    "AQEDVwADAwFfBAEBAwFPAAAODQYFAAMAAxEFBhcrMxEhEQMTIQERAwMTAxMhAzIBq9a6/o0Be7XNtLQIAXK5Arz9RAFzATX9hwJd/tL+0wEtAS"
+    "z9iwE0AAAAAAMALf/0AmoCqAANABUAHgA1QDIZGBUDAwIBTAACAgFhAAEBKE0FAQMDAGEEAQAAKQBOFxYBABYeFx4UEggGAA0BDQYIFisFIiYm"
+    "NTQ2MzIWFRQGBhM2NTQmIyIHEzI3AwYGFRQWAUtdgEGSjI2SQYAeBkc7LSBNMh/LBARIDFWcaqG4uKFqnFUBAicxem8h/k8mASQVLxx5cQAAAA"
+    "EALwAAAV4CnAAJACNAIAABAAADAQBnAAICIk0EAQMDIwNOAAAACQAJExERBQgZKzMRIzUyNjY3MxHHmDVGLxJzAcB7Cykt/WQAAAABACIAAAIj"
+    "AqgAGAAxQC4MCwICAAFMAQECAUsAAAABYQABAShNAAICA18EAQMDIwNOAAAAGAAYFiUnBQgZKzM1PgI1NCYjIgYHJzY2MzIWFhUUBgchFSKEnE"
+    "U3JR88C4obhFhEbD6pkwE/fV2BYisnKCMvMkZLLVc/Za1WfQAAAAEAIf/0AioCqAAtAERAQRoZAgMEJgECAwUEAgECA0wAAwACAQMCaQAEBAVh"
+    "AAUFKE0AAQEAYQYBAAApAE4BAB8dFxUREA8OCQcALQEtBwgWKwUiJiYnNxYWMzI2NTQmJiM1MjY1NCYjIgYHJz4CMzIeAhUUBgceAhUUBgYBIz"
+    "hnThWKDUYpLzg0VTJWXT8pJT4KiRROZjcuWEcrOiMhLxhKeAwgQzUyMSguKSktEWowLCcnJC4yM0AeFCtBLTZRFAw0Ph9GWy4AAgAXAAACUAKc"
+    "AAoADQAyQC8NAQIBAwEAAgJMBQECAwEABAIAZwABASJNBgEEBCMETgAADAsACgAKERESEQcIGishNSE1ATMRMxUjFQEzNQFc/rsBRZhcXP7IoI"
+    "1vAaD+d4aNARPCAAABACn/9AI1ApwAHwBBQD4VAQIFEA8EAwQBAgJMAAUAAgEFAmkABAQDXwADAyJNAAEBAGEGAQAAKQBOAQAZFxQTEhEODAgG"
+    "AB8BHwcIFisFIiYnNxYWMzI2NTQmIyIHJxMhFSEHNjYzMhYWFRQGBgEnV4cghA4/JTVERy9KJIcqAb/+vw8XSyM8a0NLewxNSjAxJT46PjpBMg"
+    "FWfH0REjRnTkxoNQAAAAACADP/9AJCAqgAHQApAEdARAwBAgENAQMCEwEFAwNMAAMABQQDBWkAAgIBYQABAShNBwEEBABhBgEAACkATh8eAQAl"
+    "Ix4pHykXFREPCggAHQEdCAgWKwUiJiY1ND4CMzIWFwcmJiMiBhU2NjMyFhYVFAYGJzI2NTQmIyIGFRQWAUFgdzcgRW5OTGYaiAoqGjVDGUUxO2"
+    "c/QnRMMTg4MjA7OwxQkF5Ihmo+NSwxERNRVhcaN2VFRWw+cUE1NUJANjZBAAAAAQAPAAACAwKcAAYAJEAhBQEAAUsAAAABXwABASJNAwECAiMC"
+    "TgAAAAYABhERBAgYKzMBITUhFQFTAQ/+rQH0/v8CH319/eEAAwAm//QCSwKoABoAJgAyAEVAQhQHAgUCAUwHAQIABQQCBWkAAwMBYQABAShNCA"
+    "EEBABhBgEAACkATignHBsBAC4sJzIoMiIgGyYcJg8NABoBGgkIFisFIiYmNTQ2NyYmNTQ2NjMyFhYVFAcWFhUUBgYDMjY1NCYjIgYVFBYTMjY1"
+    "NCYjIgYVFBYBOU59SDo4DxExVzk5VzAhODtIfE4cJyYdHCkpHDNCQjM0QkIMMmJHPU4fGDcfNVg0NFg1PDEfTz5GYjIBrSkcHSgoHRwp/tE0KC"
+    "ouLiopMwAAAAIAJgAAAgQCpwAWACIAMEAtBgEDAAACAwBpAAQEAWEAAQEoTQUBAgIjAk4YFwAAHhwXIhgiABYAFiYjBwgYKzM2NjcjLgI1NDY2"
+    "MzIWFhUUBgcGBgcDMjYnJiYjIgYVFBaqHTUaCz9oPkBsQUJuQRESIE4pNCw8AQFAKS83QTJkNANBakFCbEBBbUIfOiVDolQBTz8vLzQ+KjE4AA"
+    "IABQAAAq0CnAAHAAoALEApCgEEAAFMAAQAAgEEAmgAAAAiTQUDAgEBIwFOAAAJCAAHAAcREREGCBkrMxMzEyMnIQc3MycF/a79rCj/AChTqlYC"
+    "nP1kd3f3/gAAAwAsAAACaQKcABAAGQAiADlANgkBBQIBTAACAAUEAgVnAAMDAF8AAAAiTQAEBAFfBgEBASMBTgAAIiAcGhkXExEAEAAPIQcIFy"
+    "szESEyFhYVFAYHFhYVFAYGIwMzMjY1NCYjIxEzMjY1NCYjIywBJElyQykmLztDelGRiygtLSiLkjMzMzOSApwdS0YuRhcQSD1LWikBlCUfICP+"
+    "aCkjIygAAAABACP/9AKLAqgAHAAxQC4aGQwLBAMCAUwAAgIBYQABAShNAAMDAGEEAQAAKQBOAQAXFRAOCQcAHAEcBQgWKwUiJiY1NDY2MzIWFw"
+    "cmJiMiBgYVFBYzMjY3FwYGAXFollBTmGdfjSaMFkwpLkwsYUcmUReLKJMMVJxqaptVVEczKSMzYURpbyArM0dTAAIALAAAAosCnAAMABkAJ0Ak"
+    "AAMDAF8AAAAiTQACAgFfBAEBASMBTgAAGRcPDQAMAAshBQgXKzMRMzIeAhUUDgIjJzMyPgI1NC4CIyMs3FKNaTs7aY1SPkErTz8kJD9PK0ECnC"
+    "FNgV9ggE0hhQ4pUEJCUSkPAAAAAAEALAAAAi4CnAALAC9ALAACAAMEAgNnAAEBAF8AAAAiTQAEBAVfBgEFBSMFTgAAAAsACxERERERBwgbKzMR"
+    "IRUhFTMVIxUhFSwCAv6c2dkBZAKci3SLh4sAAAAAAQAsAAACCgKcAAkAKUAmAAIAAwQCA2cAAQEAXwAAACJNBQEEBCMETgAAAAkACREREREGCB"
+    "orMxEhFSEVIRUhESwB3v7AAUD+wAKci3SL/u4AAAAAAQAj//QCqwKoACIAhkuwFVBYQAsMCwIFAiEBAAMCTBtACwwLAgUCIQEGAwJMWUuwFVBY"
+    "QB8ABQAEAwUEZwACAgFhAAEBKE0AAwMAYQYHAgAAKQBOG0AjAAUABAMFBGcAAgIBYQABAShNAAYGI00AAwMAYQcBAAApAE5ZQBUBACAfHh0cGx"
+    "cVEA4JBwAiASIICBYrBSImJjU0NjYzMhYXByYmIyIGBhUUFjMyNjY1NSM1IREjJwYBYGKOTVaZZViNKIgQQzQvTi5gTiVELJYBNGgWQAxVnWpq"
+    "mlRGRDgaJjBfR2lxFTIqE4D+hkpWAAAAAQAsAAACewKcAAsAJ0AkAAEABAMBBGcCAQAAIk0GBQIDAyMDTgAAAAsACxERERERBwgbKzMRMxUhNT"
+    "MRIxEhESyeAROenv7tApz///1kARL+7gAAAQA5AAABkQKcAAsAKUAmAwEBAQJfAAICIk0EAQAABV8GAQUFIwVOAAAACwALEREREREHCBsrMzUz"
+    "ESM1IRUjETMVOV5eAVhcXHwBpHx8/lx8AAAAAQAF//QCBAKcABAAKEAlBAMCAQIBTAACAiJNAAEBAGIDAQAAKQBOAQANDAkHABABEAQIFisXIi"
+    "YnNx4CMzI2NREzERQG/2l8FZEGGSsfMjWehQxmVTUcNSI/UAGc/mR9jwAAAAEALAAAAokCnAALACZAIwoJBgMEAgABTAEBAAAiTQQDAgICIwJO"
+    "AAAACwALEhIRBQgZKzMRMxETMwEBIwMHFSye8cH++AEVt8REApz+9wEJ/uL+ggEQS8UAAAAAAQAsAAACCgKcAAUAH0AcAAAAIk0AAQECYAMBAg"
+    "IjAk4AAAAFAAUREQQIGCszETMRIRUsngFAApz974sAAQAsAAADHgKcAAwAJ0AkCwgDAwIAAUwBAQAAIk0FBAMDAgIjAk4AAAAMAAwSERIRBgga"
+    "KzMRMxMTMxEjEQMjAxEs7YuN7Zqfgp4CnP4hAd/9ZAIN/fMCDf3zAAABACwAAAKQApwACQAkQCEIAwICAAFMAQEAACJNBAMCAgIjAk4AAAAJAA"
+    "kREhEFCBkrMxEzAREzESMBESzJAQKZyv7+Apz+JAHc/WQB3P4kAAIAI//0AtkCqAAPAB8ALUAqAAMDAWEAAQEoTQUBAgIAYQQBAAApAE4REAEA"
+    "GRcQHxEfCQcADwEPBggWKwUiJiY1NDY2MzIWFhUUBgYnMjY2NTQmJiMiBgYVFBYWAX1mnFhYnGZnnFlZnGcxUjExUjEwUjExUgxWnGhonFZWnG"
+    "honFaCMWBHR2AxMWBHR2AxAAIALAAAAlwCnAAMABcAK0AoAAMAAQIDAWcABAQAXwAAACJNBQECAiMCTgAAFxUPDQAMAAwmIQYIGCszESEyFhYV"
+    "FAYGIyMVETMyNjY1NCYmIyMsAQFXiU9PiVdjaCU7IyM7JWgCnCReWFdfJOgBaw4mIyMlDQAAAAIAI//JAw0CqAATACcANUAyGRgXFhIFAgMTAQ"
+    "IAAgJMAAMDAWEAAQEoTQQBAgIAYQAAACkAThUUIR8UJxUnJiIFCBgrBScGIyImJjU0NjYzMhYWFRQGBxclMjcnNxc2NjU0JiYjIgYGFRQWFgK6"
+    "bVZ6ZpxYWJxmZ5xZHRpr/nA5K49TgQYFMVIxMFIxMVI3ZzxWnGhonFZWnGg6ZCllVB+IV3kTKRdHYDExYEdHYDEAAgAsAAACfQKcAA8AGAAzQD"
+    "AKAQIEAUwABAACAQQCZwAFBQBfAAAAIk0GAwIBASMBTgAAGBYSEAAPAA8RGCEHCBkrMxEhMhYWFRQGBgcTIycjFREzMjY1NCYjIywBAVeJTxxF"
+    "QMK3tUdoOEtLOGgCnCJaUyZLPhH+8/z8AYAdLi8dAAAAAQAZ//QCVAKoADAAMUAuHRwEAwQBAwFMAAMDAmEAAgIoTQABAQBhBAEAACkATgEAIR"
+    "8ZFwgGADABMAUIFisFIiYnNxYWMzI2NjU0JicnLgI1ND4CMzIWFhcHJiYjIgYVFBYXFx4DFRQOAgE6bZUfkA5NNx02JEQ2UTZdODJTZDI2ZVAV"
+    "jw1DLy49KiJaKVRHLDFRZAxZUDQwLg0fGiMnChALLUs5Nk4yGR4/NDQiJCEfGSQHEggZKUQ0NVM4HQAAAQAPAAACWgKcAAcAIUAeAgEAAAFfAA"
+    "EBIk0EAQMDIwNOAAAABwAHERERBQgZKzMRIzUhFSMR5tcCS9cCEYuL/e8AAAABACz/9AJrApwAEwAkQCEDAQEBIk0AAgIAYgQBAAApAE4BABAP"
+    "CwkFBAATARMFCBYrBSImNREzERQWFjMyNjY1ETMRFAYBTJ2DnhM4Nzc3E56EDJaaAXj+ezFJKChJMQGF/oialgAAAAEACgAAAoYCnAAGACFAHg"
+    "MBAgABTAEBAAAiTQMBAgIjAk4AAAAGAAYSEQQIGCszAzMTEzMD7OKkmZql4wKc/hUB6/1kAAAAAAEACgAAA2kCnAAMACdAJAsGAwMDAAFMAgEC"
+    "AAAiTQUEAgMDIwNOAAAADAAMERISEQYIGiszAzMTEzMTEzMDIwMDq6GeXWKkY12eoalmZQKc/jEBz/4xAc/9ZAHW/ioAAAEACgAAArECnAALAC"
+    "ZAIwoHBAEEAgABTAEBAAAiTQQDAgICIwJOAAAACwALEhISBQgZKzMTAzMXNzMDEyMnBwr1572Iib3n9b6WlQFXAUXAwP67/qnT0wABAAoAAAKl"
+    "ApwACAAjQCAHBAEDAgABTAEBAAAiTQMBAgIjAk4AAAAIAAgSEgQIGCshEQMzExMzAxEBCf+4lZW5/wEEAZj+/wEB/mj+/AAAAAEAIAAAAk0CnA"
+    "AJAC9ALAYBAAEBAQMCAkwAAAABXwABASJNAAICA18EAQMDIwNOAAAACQAJEhESBQgZKzM1ASE1IRUBIRUgAVH+vgIP/rIBXXkBmIt5/miLAAAA"
+    "AgAY//QCCAH+AB4AKAB8S7AVUFhADSMPDggEBAEcAQAEAkwbQA0jDw4IBAQBHAEDBAJMWUuwFVBYQBgAAQECYQACAitNBgEEBABhAwUCAAApAE"
+    "4bQBwAAQECYQACAitNAAMDI00GAQQEAGEFAQAAKQBOWUAVIB8BAB8oICgbGhMRDAoAHgEeBwgWKxciJiY1NDY2NzQmIyIGByc2NjMyFhUVFBYW"
+    "FyMnBgY3MjY1NQYGFRQWwy9OLlWUYCIxHy8IgBl1VWpyBAgFjRIcVQMtPE9gKAwkQS09SCQHNSwdHi4yQl5xbSBKQhY8JyFoMEQMBx0nGB0AAA"
+    "ACADL/9AI8ApwAEgAeAIJLsBVQWEAKCAEFAwMBAAQCTBtACggBBQMDAQEEAkxZS7AVUFhAHQACAiJNAAUFA2EAAwMrTQcBBAQAYQEGAgAAKQBO"
+    "G0AhAAICIk0ABQUDYQADAytNAAEBI00HAQQEAGEGAQAAKQBOWUAXFBMBABoYEx4UHgwKBwYFBAASARIICBYrBSImJwcjETMVNjYzMhYWFRQGBi"
+    "cyNjU0JiMiBhUUFgFhKFcYE4WYGFcoQGM4OGNwLEFBLC1BQQwmKUMCnPApKT5zUVF3QHZNRURIQ0xNQgAAAAABABj/9AH2Af4AHwAxQC4cGw0M"
+    "BAMCAUwAAgIBYQABAStNAAMDAGEEAQAAKQBOAQAZFxEPCQcAHwEfBQgWKwUiJiY1NDY2MzIWFhcHJiYjIgYGFRQWFjMyNjcXDgIBFlJxO0BzSy"
+    "tVSRd/DC8dGzIfIDEbICwNfBlKUwxCd05OdUAYOTEuIBobPjU2PxsZFi0tNRYAAgAY//QCMwKcABUAIQCCS7AVUFhACgsBBQETAQAEAkwbQAoL"
+    "AQUBEwEDBAJMWUuwFVBYQB0AAgIiTQAFBQFhAAEBK00HAQQEAGEDBgIAACkAThtAIQACAiJNAAUFAWEAAQErTQADAyNNBwEEBABhBgEAACkATl"
+    "lAFxcWAQAdGxYhFyESEQ0MCQcAFQEVCAgWKxciJiY1NDY2MzIWFzUzERQWFyMnBgY3MjY1NCYjIgYVFBbzQGM4OGNAKVYYmAcKkRQfUwgsQUEs"
+    "LUFBDEB3UVFzPikp8P4mJWY3QyskdkJNTENIREVNAAIAGP/0AiUB/gAWAB0APkA7EwEDAhQBAAMCTAAEAAIDBAJnAAUFAWEAAQErTQADAwBhBg"
+    "EAACkATgEAHBoYFxEPDQwJBwAWARYHCBYrBSImJjU0NjYzMhYWByEWFjMyNjcXBgYDMyYmIyIGAShQe0VJeUhSdTwF/pEERSojMw55J3W04gFA"
+    "LCtDDD92Uk90QE2HWDQ0FRAsOTYBODAxLgABAAUAAAFbAtgAFAAtQCoAAgADAQIDaQUBAAABXwQBAQElTQcBBgYjBk4AAAAUABQREyEkEREICB"
+    "wrMxEjNTM1NDY2MzMVIyIGFRUzFSMRV1JSKFRDRSooGmxsAXx0UTtCGngQHUN0/oQAAAACABj/NQIiAf8AHwAsALxLsBFQWEAPGgEGAwwBAgUF"
+    "BAIBAgNMG0APGgEGBAwBAgUFBAIBAgNMWUuwEVBYQB8AAQcBAAEAZQAGBgNhBAEDAytNCAEFBQJhAAICIwJOG0uwG1BYQCMAAQcBAAEAZQAEBC"
+    "VNAAYGA2EAAwMrTQgBBQUCYQACAiMCThtAIQgBBQACAQUCaQABBwEAAQBlAAQEJU0ABgYDYQADAysGTllZQBkhIAEAKCYgLCEsHBsYFhAOCQcA"
+    "HwEfCQgWKwUiJiYnNxYWMzI2NTUGBiMiJiY1NDY2MzIWFzczERQGAzI2NjU0JiMiBhUUFgElKVRIF3wONBowOiBTKjZiPj5gMy9XHBSDhngeMR"
+    "5BLC1BQcsVNC0tGxQtMVkoJjpsS1dvNiopRP41fHQBUxc4MEk4PEFCQQAAAAABADIAAAIKApwAFAAtQCoDAQMBAUwAAAAiTQADAwFhAAEBK00F"
+    "BAICAiMCTgAAABQAFCQTIxEGCBorMxEzFTY2MzIWFREjETQmJiMiBhUVMpgRTzlgR5gIHyUwLAKc7hw0a2X+0gEIIzojRUT/AAAAAgAYAAABHQ"
+    "L2AAsAEQBZS7AJUFhAHAUBAAABYQABASpNAAICA18AAwMlTQYBBAQjBE4bQBoAAQUBAAMBAGkAAgIDXwADAyVNBgEEBCMETllAFQwMAQAMEQwR"
+    "EA8ODQcFAAsBCwcIFisTIiY1NDYzMhYVFAYDESM1MxHDJTU1JSY0NHNe9wJCNSUmNDQmJTX9vgF8dP4QAAAC/7r/XwDeAvYACwAYAFlLsAlQWE"
+    "AcBQEAAAFhAAEBKk0ABAQlTQADAwJgBgECAicCThtAGgABBQEABAEAaQAEBCVNAAMDAmAGAQICJwJOWUAVDQwBABQTEA4MGA0YBwUACwELBwgW"
+    "KxMiJjU0NjMyFhUUBgMjNTMyNjURMxEUBgaEJTU1JSU1NZhXOycbmDJVAkI1JSY0NCYlNf0deA4ZAfL9+Dg8FQABADIAAAIzApwACwAqQCcKCQ"
+    "YDBAIBAUwAAAAiTQABASVNBAMCAgIjAk4AAAALAAsSEhEFCBkrMxEzETczBxMjJwcVMpimtMLRtIE0Apz+mLzP/t+0N30AAQAyAAABNwKcAAwA"
+    "IUAeAAEBIk0AAgIAYAMBAAAjAE4BAAsJBgUADAEMBAgWKzMiJiY1ETMRFBYzMxXWPUgfmBwmKxU9OgIQ/hgjFXwAAAABADIAAANEAf4AJABWtg"
+    "kDAgQAAUxLsBFQWEAWBgEEBABhAgECAAAlTQgHBQMDAyMDThtAGgAAACVNBgEEBAFhAgEBAStNCAcFAwMDIwNOWUAQAAAAJAAkJBMkEyQjEQkI"
+    "HSszETMXNjYzMhYXNjYzMhYVESMRNCYmIyIGFREjETQmJiMiBhURMoUTEU43O0cRHVk0X0iYCCAlLiqZBx8kLysB8EIcNCopKSprZf7SAQgjOi"
+    "NBQf76AQgjOiNEQf79AAAAAQAyAAACCgH+ABQATLUDAQMAAUxLsBFQWEATAAMDAGEBAQAAJU0FBAICAiMCThtAFwAAACVNAAMDAWEAAQErTQUE"
+    "AgICIwJOWUANAAAAFAAUJBMjEQYIGiszETMXNjYzMhYVESMRNCYmIyIGFRUyhRMRTzlgR5gIHyUwLAHwQhw0a2X+0gEIIzojRUT/AAAAAgAY//"
+    "QCJQH+AA8AGwAtQCoAAwMBYQABAStNBQECAgBhBAEAACkAThEQAQAXFRAbERsJBwAPAQ8GCBYrBSImJjU0NjYzMhYWFRQGBicyNjU0JiMiBhUU"
+    "FgEfRXhKSnhFRHhKSnhELj0/LC0/Pgw4dVlaczc3c1pZdTh2Qk5PPz9PTkIAAgAy/18CPAH+ABIAHgBsQAoDAQUAEQECBAJMS7ARUFhAHQAFBQ"
+    "BhAQEAACVNBwEEBAJhAAICKU0GAQMDJwNOG0AhAAAAJU0ABQUBYQABAStNBwEEBAJhAAICKU0GAQMDJwNOWUAUFBMAABoYEx4UHgASABImIxEI"
+    "CBkrFxEzFzY2MzIWFhUUBgYjIiYnFRMyNjU0JiMiBhUUFjKEFBhXKEBjODhjQChXGGcsQUEsLUFBoQKRRCkpQHVRUXU+KinoAQtIRkRMQE1MRQ"
+    "AAAgAY/1QCogH+AB0AKQCeS7ARUFhAEhIBBgIEAQEFGgEEARsBAAQETBtAEhIBBgMEAQEFGgEEARsBAAQETFlLsBFQWEAiAAYGAmEDAQICK00I"
+    "AQUFAWEAAQEpTQAEBABiBwEAAC0AThtAJgADAyVNAAYGAmEAAgIrTQgBBQUBYQABASlNAAQEAGIHAQAALQBOWUAZHx4BACUjHikfKRkXFBMQDg"
+    "gGAB0BHQkIFisFIiY1NQYGIyImJjU0NjYzMhYXNzMRFBYzMjcVBgYBMjY1NCYjIgYVFBYCM01cGFYpQGM4OGNAKVYYFIQRKR0pEDz+zixBQSwt"
+    "QUGsTFZQKCo+dVFRdUApKUT+Nh8pCoMFDAEWRUxNQExERkgAAAABADIAAAFlAgEADgBOQAoDAQIABwEDAgJMS7ARUFhAEgACAgBhAQEAACVNBA"
+    "EDAyMDThtAFgAAACVNAAICAWEAAQErTQQBAwMjA05ZQAwAAAAOAA4yExEFCBkrMxEzFzY2FxUmJiMiBhUVMngbF1A5DBILNzsB8Fs8MAOYAgE0"
+    "O/oAAAABABX/9AH7Af4AKAA0QDEYAQMCGQQDAwEDAkwAAwMCYQACAitNAAEBAGEEAQAAKQBOAQAdGxYUCAYAKAEoBQgWKwUiJic3FhYzMjY1NC"
+    "YnJyYmNTQ2NjMyFhcHJiYjIhUUFhcXFhYVFAYGAQhXfx2BCz8rJTkiK1lIWj9oPUd5HIAHNCJSHCFcWlZCbgxAPi8fHxcXEBYHDwxKPjRGIzM7"
+    "LxsTKA8TBhEQPj46TiYAAAEADQAAAWMCbAAUADVAMgADAgOFBQEBAQJfBAECAiVNAAYGAGAHAQAAIwBOAQATEQ4NDAsKCQgHBgUAFAEUCAgWKy"
+    "EiJiY1NSM1MzUzFTMVIxUUFjMzFQEDPUgfUlKYbGwbJSwVPTrwdHx8dMgjFXwAAAAAAQAy//QCBwHwABQAXkuwFVBYtRIBAAIBTBu1EgEEAgFM"
+    "WUuwFVBYQBMDAQEBJU0AAgIAYgQFAgAAKQBOG0AXAwEBASVNAAQEI00AAgIAYgUBAAApAE5ZQBEBABEQDw4LCQYFABQBFAYIFisXIiYmNREzER"
+    "QWMzI2NREzESMnBgbeQksfmCklLSmZhBUWQQwxXkMBKv7rRC08RQEF/hBGJS0AAAABAAAAAAIOAfAABgAhQB4DAQIAAUwBAQAAJU0DAQICIwJO"
+    "AAAABgAGEhEECBgrMwMzExMzA7GxnWpqnbIB8P6uAVL+EAAAAAABAAAAAALTAfAADAAnQCQLBgMDAwABTAIBAgAAJU0FBAIDAyMDTgAAAAwADB"
+    "ESEhEGCBorMwMzExMzExMzAyMDA3x8lktAkEBLl3ymSEcB8P6wAVD+sAFQ/hABZP6cAAABAAAAAAIVAfAACwAmQCMKBwQBBAIAAUwBAQAAJU0E"
+    "AwICAiMCTgAAAAsACxISEgUIGSsxEyczFzczBxMjJwe4qaZWVaapuKZkZQED7Xl57f79j48AAAAAAQAA/18CBgHwABAAKEAlCQYCAAEBTAIBAQ"
+    "ElTQAAAANiBAEDAycDTgAAABAADxIUIQUIGSsXNTMyNjY3AzMTEzMDDgIjQR4iIhMIvqNhX6O+GDFMQaFuBhcZAe3+ygE2/hA/RhwAAAABAB4A"
+    "AAHwAfAACQAtQCoGAQABAQICSwAAAAFfAAEBJU0AAgIDXwQBAwMjA04AAAAJAAkSERIFCBkrMzUlIzUhFQUhFR4BAfMBtv8AAQ55/nl5/nkAAA"
+    "AAAQAlAj4BrgLWAAoAJ7EGZERAHAkBAQABTAAAAQCFAwICAQF2AAAACgAKEyIECBgrsQYARBM3NjMyFhcXIycHJZMWHA4aCpKAREQCPoQUCwmE"
+    "PT0AAQAlAjgBrgLQAAkAKbEGZERAHgUBAAEBTAIBAQABhQMBAAB2AQAHBgQDAAkBCQQIFiuxBgBEEyInJzMXNzMHBuodFZOBRESAkhYCOBOFPT"
+    "2FEwAAAQA5AjkBWAKxAA0AMbEGZERAJgMBAQIBhQACAAACWQACAgBhBAEAAgBRAQALCggGBAMADQENBQgWK7EGAEQTIiYnMxYWMzI2NzMGBsg1"
+    "UQlVBCAWFyAEVQlRAjlFMxAbGxAzRQAAAAABAB4CQgCrAs8ACwAnsQZkREAcAAEAAAFZAAEBAGECAQABAFEBAAcFAAsBCwMIFiuxBgBEEyImNT"
+    "Q2MzIWFRQGZR0qKh0dKSkCQikdHSoqHR0pAAACAA8CFwEYAyAADwAbADmxBmREQC4AAQADAgEDaQUBAgAAAlkFAQICAGEEAQACAFEREAEAFxUQ"
+    "GxEbCQcADwEPBggWK7EGAEQTIiYmNTQ2NjMyFhYVFAYGJzI2NTQmIyIGFRQWkyQ8JCQ8JCU8JCQ8JRQbGxQTHBwCFyQ9JCU7JCQ7JSQ9JFYcEx"
+    "QbGxQTHAABACX/UgECAAAAFABbsQZkRLUSAQACAUxLsA1QWEAYAAIBAAECcgABAgABVwABAQBhAwEAAQBRG0AZAAIBAAECAIAAAQIAAVcAAQEA"
+    "YQMBAAEAUVlADQEADw0IBwAUARQECBYrsQYARBciJiY1NDY3MwYGFRQWMzI2NxUGBrM2PhozHY0iPR4QDxwGCzGuHSkTIykJESESEgwIAUsEBg"
+    "AAAQApAVMA7AKcAA4AIEAdCQEAAQFMAgEAAAFfAAEBIgBOAQAIBwAOAQ4DCBYrEyImNTQ2NzczBxYWFRQGiyg6BANMWjUgKzkBUzooCRIIxIkH"
+    "NCMoOgAAAAEAKQFfAOwCqAANAB9AHAEBAQABTAIBAQEAYQAAACgBTgAAAA0ADSYDCBcrEzcmJjU0NjMyFhUUBwc/NSArOigoOQZNAV+ICDUiKT"
+    "k5KRIRxAAAAAEAKf9uAOwAuAANADy1AQEBAAFMS7AhUFhADAAAAAFfAgEBAScBThtAEQAAAQEAWQAAAAFfAgEBAAFPWUAKAAAADQANJgMIFysX"
+    "NyYmNTQ2MzIWFRQHBz81ICs6KCg5Bk2SiQg1Iik5OSkSEcUAAAACACkBUwHJApwADgAdACxAKRgJAgABAUwFAgQDAAABXwMBAQEiAE4QDwEAFx"
+    "YPHRAdCAcADgEOBggWKxMiJjU0Njc3MwcWFhUUBjMiJjU0Njc3MwcWFhUUBosoOgYESVo1ICs5tSg5BANLWzYgKzgBUzooCRYMvIkHNCMoOjoo"
+    "CRIIxIkHNCMoOgAAAAIAKQFfAckCqAANABsAK0AoDwECAQABTAUDBAMBAQBhAgEAACgBTg4OAAAOGw4bFhQADQANJgYIFysTNyYmNTQ2MzIWFR"
+    "QHBzM3JiY1NDYzMhYVFAcHPzUgKzooKDkGTYM1ICs6KCg5Bk0BX4gINSIpOTkpEhHEiAg1Iik5OSkSEcQAAAIAKf9uAckAuAANABsATLYPAQIB"
+    "AAFMS7AhUFhADwIBAAABXwUDBAMBAScBThtAFQIBAAEBAFkCAQAAAV8FAwQDAQABT1lAEg4OAAAOGw4bFhQADQANJgYIFysXNyYmNTQ2MzIWFR"
+    "QHBzM3JiY1NDYzMhYVFAcHPzUgKzooKDkGTYQ1ICs5KCk4Bk2SiQg1Iik5OSkSEcWJCDUiKTk5KRIRxQAAAQApAAACKQKcAAsAKUAmAAICIk0E"
+    "AQAAAV8DAQEBJU0GAQUFIwVOAAAACwALEREREREHCBsrMxEjNTM1MxUzFSMR4bi4kLi4AXx0rKx0/oQAAAAAAQApAAACKQKcABMAN0A0BwEBCA"
+    "EACQEAZwAEBCJNBgECAgNfBQEDAyVNCgEJCSMJTgAAABMAExEREREREREREQsIHyszNSM1MzUjNTM1MxUzFSMVMxUjFeG4uLi4kLi4uLitc1x0"
+    "rKx0XHOtAAAAAAEANQBYAYEBpAAPAB9AHAABAAABWQABAQBhAgEAAQBRAQAJBwAPAQ8DCBYrNyImJjU0NjYzMhYWFRQGBtsuSy0tSy4uSy0tS1"
+    "gtTC0uSy0tSy4tTC0AAAADACn/9AL6ALgACwAXACMAMEAtBQMCAQEAYQgEBwIGBQAAKQBOGRgNDAEAHx0YIxkjExEMFw0XBwUACwELCQgWKwUi"
+    "JjU0NjMyFhUUBiEiJjU0NjMyFhUUBjMiJjU0NjMyFhUUBgKZKDo6KCk4OP3JKDo6KCg5Od4oODgoKTk5DDooKTk5KSg6OigpOTkpKDo6KCk5OS"
+    "koOgAAAAAHABj/9AVmAqgADwATAB8ALwA/AEsAVwDqS7AJUFhALAkHEAMEDQsOAwAKBABqAAUFAWECAQEBKE0UDBMDCgoDYRIIEQYPBQMDIwNO"
+    "G0uwFVBYQDIQAQQOAQALBABpCQEHDQELCgcLagAFBQFhAgEBAShNFAwTAwoKA2ESCBEGDwUDAyMDThtAOhABBA4BAAsEAGkJAQcNAQsKBwtqAA"
+    "ICIk0ABQUBYQABAShNDwEDAyNNFAwTAwoKBmESCBEDBgYpBk5ZWUA7TUxBQDEwISAVFBAQAQBTUUxXTVdHRUBLQUs5NzA/MT8pJyAvIS8bGRQf"
+    "FR8QExATEhEJBwAPAQ8VCBYrEyImJjU0NjYzMhYWFRQGBgMBMwEDMjY1NCYjIgYVFBYBIiYmNTQ2NjMyFhYVFAYGISImJjU0NjYzMhYWFRQGBi"
+    "UyNjU0JiMiBhUUFiEyNjU0JiMiBhUUFt02WjU1WjY2WjU1WlMB03/+LGEhLi4hIC4uAjc2WjU1WjY3WTU1WQF2Nlo1NVo2N1k1NVn+HCAvLyAg"
+    "Ly8BzSAuLiAhLi4BHjVaNjdZNTVZNzZaNf7iApz9ZAGULiEgLi4gIS7+YDZaNjdYNTVYNzZaNjZaNjdYNTVYNzZaNncuISAuLiAhLi4hIC4uIC"
+    "EuAAABACkAKAFrAc0ABQAlQCIEAQIBAAFMAAABAQBXAAAAAV8CAQEAAU8AAAAFAAUSAwgXKzcnNzMHF72UlK2UlSjS09PSAAEAKQAoAWsBzAAF"
+    "ACVAIgQBAgEAAUwAAAEBAFcAAAABXwIBAQABTwAAAAUABRIDCBcrNzcnMxcHKZaVrpOTKNHT09EAAQAPAAACYQKcAAMAGUAWAAAAIk0CAQEBIw"
+    "FOAAAAAwADEQMIFyszATMBDwHUfv4tApz9ZAAAAAACADUBiwFWArMAHQAoAEJAPw8BAQIiDggDBAEbAQMEA0wAAgABBAIBaQADAzNNBgEEBABh"
+    "BQEAADUATh8eAQAeKB8oGhkTEQwKAB0BHQcJFisTIiY1NDY2Nzc0JiMiBgcnNjYzMhYHFRQWFyMnBgYnMjY1NQcGBhUUFqA0NyhEKiMRFw0XA1"
+    "cPRzRAQAEBBFQJCisGFR0lGxMQAYs6JiQkEAUEFA8KDh8fHjU8PBo6HyARF0gWFBEDAg8LCxEAAAACADUAKAJoAc0ABQALADNAMAoHBAEEAQAB"
+    "TAIBAAEBAFcCAQAAAV8FAwQDAQABTwYGAAAGCwYLCQgABQAFEgYIFyslJzczBxchJzczBxcBuJKSr5WW/mGUlK2UlSjT0tLT09LS0wAAAAEANQ"
+    "A4AjUBpgAFACRAIQMBAgAChgABAAABVwABAQBfAAABAE8AAAAFAAUREQQIGCslNSE1IREBtf6AAgA473/+kgAABAA1//QC6QKnABMAJwA2AD8A"
+    "abEGZERAXjEBBggBTAwHAgUGAgYFAoAAAQADBAEDaQAEAAkIBAlpAAgABgUIBmcLAQIAAAJZCwECAgBhCgEAAgBRKCgVFAEAPz05Nyg2KDY1ND"
+    "MyKykfHRQnFScLCQATARMNCBYrsQYARAUiLgI1ND4CMzIeAhUUDgInMj4CNTQuAiMiDgIVFB4CJxEzMhYWFRQGBxcjJyMVNTMyNjU0JiMjAY5H"
+    "fV82Nl99R0h+XzY2X35IOWVMKytMZTk5Y0wrK0xjZJcwSywjNGtsZSA0HScnHTQMNl99SEd9XzY2X31HSH1fNkUrTGU5OWRMKytMZDk5ZUwraA"
+    "FwEzEuHzwOlYuL1g8YGA8AAAABADUCOgFgApwAAwAmsQZkREAbAAABAQBXAAAAAV8CAQEAAU8AAAADAAMRAwgXK7EGAEQTNSEVNQErAjpiYgAA"
+    "AgAoAWIBbAKnAA8AGwA5sQZkREAuAAEAAwIBA2kFAQIAAAJZBQECAgBhBAEAAgBRERABABcVEBsRGwkHAA8BDwYIFiuxBgBEEyImJjU0NjYzMh"
+    "YWFRQGBicyNjU0JiMiBhUUFsosSiwsSiwtSisrSi0fKiofHisrAWIsSi0tSSwsSS0tSixaKx4eKyseHisAAgA1AAACNQHvAAsADwA6QDcDAQEE"
+    "AQAFAQBnCAEFBQJfAAICJU0ABgYHXwkBBwcjB04MDAAADA8MDw4NAAsACxERERERCggbKzc1IzUzNTMVMxUjFQU1IRX1wMCAwMD+wAIAtGdsaG"
+    "hsZ7SAgAAAAAEANQGTAWIDEQAXADBALQwLAgIAAQEDAgJMAAAAAWEAAQEyTQACAgNfBAEDAzMDTgAAABcAFxUlJwUJGSsTNT4CNTQmIyIGByc2"
+    "NjMyFhUUBgczFTVMViQZEhYbBFsQTTg8UVZJngGTUTRDMBYSEhgTISosNDg3UzFXAAABADUBiwFoAxEAKABEQEEZGAIDBCIBAgMEAwIBAgNMAA"
+    "MAAgEDAmkABAQFYQAFBTJNAAEBAGEGAQAANQBOAQAdGxYUEQ8ODAgGACgBKAcJFisTIiYnNxYWMzI2NTQmIyM1MzI1NCYjIgYHJzY2MzIWFRQG"
+    "BxYWFRQGBss3TRJbByEVGhglJA8PQR0REh4GWRFNNT9SHRQbICxHAYsrKCETFBcRFhJUJhMQEREhJic1MR4rCgovISUzGwAAAAEANQI+AQUC1w"
+    "ANAB+xBmREQBQAAAEAhQIBAQF2AAAADQANJAMIFyuxBgBEEzY2NzYzMhYVFAcGBgc1HDccDxoYIBMTJRMCPiJDIhIgGBoQDRwOAAEAMv9eAgcB"
+    "7wAUAFq2Ew4CAwEBTEuwKlBYQBwCAQAAFk0AAwMVTQABAQRhAAQEFU0GAQUFGAVOG0AaAAEABAUBBGkCAQAAFk0AAwMVTQYBBQUYBU5ZQA4AAA"
+    "AUABQjERMjEQcHGysXETMRFBYzMjY1ETMRIycGBiMiJxUymCArMCmZig0QMBksIaICkf73SjI2RgEJ/hErHRoetAAAAAABABj/XgHvApsAEQAp"
+    "QCYBAQIBAUwDAQEBAF8AAAAiTQUEAgICJwJOAAAAEQARERERKAYIGisXES4CNTQ2NjMhFSMRIxEjEaYoQSUzVjQBGi9fXKIByQs0TCw0VjND/Q"
+    "YC+v0GAAAAAAEANQCXAPgBWQALAB9AHAABAAABWQABAQBhAgEAAQBRAQAHBQALAQsDCBYrNyImNTQ2MzIWFRQGlyg6OigoOTmXOSgpODgpKDkA"
+    "AAABAEn/RQEgABkAIABxsQZkREATFwECAwQBAQIDAQABA0wWFQIDSkuwDVBYQBwAAwIBA3AAAgEChQABAAABWQABAQBiBAEAAQBSG0AbAAMCA4"
+    "UAAgEChQABAAABWQABAQBiBAEAAQBSWUAPAQAaGA4MCAYAIAEgBQgWK7EGAEQXIiYnNxYWMzI2NTQmIyIHBicmJjc3Fwc2MzIWFhUUBgahGC0T"
+    "EAgjEhIaFBEMDwkIBwUENCkeDhQTKBslOrsHBjIECQwPDA4FAwUEEQdUGTADDBsXHSMQAAABADUBkwDuAwsACAAjQCAAAQAAAwEAZwACAjJNBA"
+    "EDAzMDTgAAAAgACBIREQUJGSsTNSM1MjY3MxGJVCk3Ck8Bk/RXDh/+iAACADkBiwFoArEADQAZACtAKAABAAMCAQNpBQECAgBhBAEAADUATg8O"
+    "AQAVEw4ZDxkJBwANAQ0GCRYrEyImJjU0NjYzMhYVFAYnMjY1NCYjIgYVFBbRKUYpKUYpPllZPhUcHBUUHR0BiyBBMjNBH0dMS0hNIyMjIyMjIy"
+    "MAAgA1ACgCaAHNAAUACwAzQDAKBwQBBAEAAUwCAQABAQBXAgEAAAFfBQMEAwEAAU8GBgAABgsGCwkIAAUABRIGCBcrJTcnMxcHITcnMxcHASaU"
+    "lK6UlP5hlpWuk5Mo09LS09PS0tMAAAAEADUAAAMgApsAAwAMABcAGgBqsQZkREBfGgEIBRABBggCTAADAAIHAwJnAAcFAQdXBAEADQEFCAAFZw"
+    "sBCAkBBgEIBmgABwcBXw4KDAMBBwFPDQ0EBAAAGRgNFw0XFhUUExIRDw4EDAQMCwoIBwYFAAMAAxEPCBcrsQYARDMBMwEDNSM1MjY3MxEBNSM1"
+    "NzMVMxUjFSczNW4B1H/+LGRUKTcKTwGTtbVlOjqzTgKb/WUBJPNYDR/+if7cSk7f1ldKoV8AAwA1AAADIwKbAAMADAAlALixBmRES7ARUFhADh"
+    "oBBQcZAQgFDgEBCANMG0AOGgEFBhkBCAUOAQEIA0xZS7ARUFhALAQBAAMFAFcAAwACBwMCZwAHBgsCBQgHBWoACAEBCFcACAgBXwwJCgMBCAFP"
+    "G0AtAAMAAgcDAmcABwAGBQcGagQBAAsBBQgABWcACAEBCFcACAgBXwwJCgMBCAFPWUAiDQ0EBAAADSUNJSQjHhwXFQQMBAwLCggHBgUAAwADEQ"
+    "0IFyuxBgBEMwEzAQM1IzUyNjczEQE1PgM1NCYjIgYHJzY2MzIWFRQGBzMVbgHUf/4sZFQpNwpPAQgZQ0AqGRIWGwVbEE04PFJXSJ4Cm/1lASTz"
+    "WA0f/on+3FESLTIyFhUTGBMhKSw0NzdTMVcAAAQANQAAA4oCpwAnACsANgA5ATOxBmRES7AbUFhAGBkYAgMEIQECAwQDAgECOQEKAC8BCAoFTB"
+    "tAGxkYAgMEIQECAwQBCQIDAQEJOQEKAC8BCAoGTFlLsBVQWEAzBgEFAAQDBQRpAAMAAgEDAmkJAQEOAQAKAQBpDQEKCwEIBwoIaAkBAQEHXxAM"
+    "DwMHAQdPG0uwG1BYQDoABgUEBQYEgAAFAAQDBQRpAAMAAgEDAmkJAQEOAQAKAQBpDQEKCwEIBwoIaAkBAQEHXxAMDwMHAQdPG0A+AAYFBAUGBI"
+    "AABQAEAwUEaQADAAIJAwJpAAkBBwlXAAEOAQAKAQBpDQEKCwEIBwoIaAAJCQdfEAwPAwcJB09ZWUArLCwoKAEAODcsNiw2NTQzMjEwLi0oKygr"
+    "KikcGhYUEQ8ODAgGACcBJxEIFiuxBgBEEyImJzcWFjMyNjU0JiMjNTMyNTQmIyIGByc2MzIWFRQGBxYWFRQGBgMBMwEhNSM1NzMVMxUjFSczNc"
+    "s3TRJbByEVGhglJA8PQR0REh4GWSNzPVEdFBsgLEctAdR//iwBpbW1ZTk5tE8BIisnIBMTFhAXE1QnERERESFNNTEeKwoKLyEkMxv+3gKb/WVK"
+    "Tt/WV0qhXwAAAQAo//QCFQH+AAYABrMDAAEyKwUlNSUVBQUCFf4TAe3+vAFEDNRj0452eAACADUAYAI1AZoAAwAHAC9ALAAABAEBAgABZwACAw"
+    "MCVwACAgNfBQEDAgNPBAQAAAQHBAcGBQADAAMRBggXKxM1IRUFNSEVNQIA/gACAAEbf3+7gYEAAAAAAQAo//QCFQH+AAYABrMEAAEyKxc1JSU1"
+    "BRUoAUX+uwHtDI54do7TYwAAAAACACj/9AI0AqgAHQApADxAOQ8OAgIAAUwFAQIABAACBIAAAAABYQABAShNAAQEA2EGAQMDKQNOHx4AACUjHi"
+    "kfKQAdAB0lKgcIGCs3NT4CNzY2NTQmIyIGByc2NjMyFhYVFAYHBgYPAiImNTQ2MzIWFRQGugIbOCwvLjkwLEUNiRyOY0J0SUk1LTAEAUwoOTko"
+    "KTg48wwwPCsVFhsZGSAiJjJGSiVLO0JJGRUkIwr/OigpODgpKDoAAgAj//QCzwKoADwASgC/S7AZUFhAFiMBCQRBAQUJFQECBToBBwI7AQAHBU"
+    "wbQBYjAQkEQQEICRUBAgU6AQcCOwEABwVMWUuwGVBYQCsLCAIFAwECBwUCaQAGBgFhAAEBKE0ACQkEYQAEBCtNAAcHAGEKAQAAKQBOG0AwCwEI"
+    "BQIIWQAFAwECBwUCaQAGBgFhAAEBKE0ACQkEYQAEBCtNAAcHAGEKAQAAKQBOWUAfPj0BAEVDPUo+Sjk3Ly0oJiEfGRcTEQsJADwBPAwIFisFIi"
+    "4CNTQ+AjMyHgIVBgYjIiYnBgYjIiYmNTQ2NjMyFhcVFBYzMjY3NCYmIyIOAhUUHgIzMjcVBgMyNjU1JiYjIgYGFRQWAXxHfV82Nl9+SEV6XTUE"
+    "WEQiOg0XPiAjPyc3WTIePRwhFSAoA0d3SDpkTCorTWU6Rj9AZBgrCBMKFScZIQw2X31IR35fNjJaeEZeZyIgICAlSDVMWCULCb0iIzs5SXNCLE"
+    "xkOTlkTCokThwBBi0sVAICES4tIiMAAgAY//QA2wH+AAsAFwAtQCoEAQAAAWEAAQErTQADAwJhBQECAikCTg0MAQATEQwXDRcHBQALAQsGCBYr"
+    "EyImNTQ2MzIWFRQGAyImNTQ2MzIWFRQGeig6OigoOTkoKDo6KCg5OQE8OCgpOTkpKDj+uDooKTg4KSg6AAAAAAIAGP9uANsB/gALABkAU7UNAQ"
+    "MCAUxLsCFQWEAXBAEAAAFhAAEBK00AAgIDXwUBAwMnA04bQBQAAgUBAwIDYwQBAAABYQABASsATllAEwwMAQAMGQwZFBIHBQALAQsGCBYrEyIm"
+    "NTQ2MzIWFRQGAzcmJjU0NjMyFhUUBwd6KDo6KCg5OXQ1ICs6KCg5Bk0BPDgoKTk5KSg4/jKJCDUiKTg4KRMRxAAAAAEALP9fASwCnAAHACVAIg"
+    "ABAQBfAAAAIk0AAgIDXwQBAwMnA04AAAAHAAcREREFCBkrFxEhFSMRMxUsAQCAgKEDPXT9qnMAAAEADwAAAasCnAADABlAFgAAACJNAgEBASMB"
+    "TgAAAAMAAxEDCBcrIQEzAQEU/vuZAQMCnP1kAAAAAQAh/18BIQKcAAcAJUAiAAEBAl8AAgIiTQAAAANfBAEDAycDTgAAAAcABxEREQUIGSsXNT"
+    "MRIzUhESGAgAEAoXMCVnT8wwAAAQA1ATgCGAKcAAYAJ7EGZERAHAUBAQABTAAAAQCFAwICAQF2AAAABgAGEREECBgrsQYARBMTMxMjJwc1uXG5"
+    "j2JjATgBZP6cwsIAAAEACv+AAaQAAAADACaxBmREQBsAAAEBAFcAAAABXwIBAQABTwAAAAMAAxEDCBcrsQYARBc1IRUKAZqAgIAAAAABADUCPg"
+    "EFAtgACwAfsQZkREAUAAABAIUCAQEBdgAAAAsACycDCBcrsQYARBMmJicmNTQ2MzIXF5MTJRMTIRcaEG4CPg4cDRMXFyIThwAAAAIALP/0AO8C"
+    "nAAFABEAM0AwBAECAQABTAQBAQEAXwAAACJNAAMDAmEFAQICKQJOBwYAAA0LBhEHEQAFAAUSBggXKzcnNTMVBwciJjU0NjMyFhUUBlUpwio2KD"
+    "o6KCg5OfP8ra38/zooKTg4KSg6AAACACgBsgFyApwAAwAHACRAIQUDBAMBAQBfAgEAACIBTgQEAAAEBwQHBgUAAwADEQYIFysTJzMHISczB/MP"
+    "jg7+0g6ODgGy6urq6gAAAgAYAAAC9wKcABsAHwBHQEQHBQIDDwgCAgEDAmgOCQIBDAoCAAsBAGcGAQQEIk0QDQILCyMLTgAAHx4dHAAbABsaGR"
+    "gXFhUUExEREREREREREREIHyszNyM3MzcjNzM3MwczNzMHMwcjBzMHIwcjNyMHEzM3I4YSgBSAFIAUgBOME4kTjROBFYATgBSBEo0SiBImiROJ"
+    "f4uHjH9/f3+Lh4x/f38BC4YAAwAZ/6kCVALrACcALwA2ADRAMTYwLykmHBsZGBUSCQgFBAEQAQABTAAAAQEAVwAAAAFfAgEBAAFPAAAAJwAnFB"
+    "MDCBYrBTUmJic3FhYXNScuAjU0NjY3NTMVFhYXByYnFRceAxUUBgYHFQM1BgYVFBYXEzY2NTQmJwEQXX4ckAs0KCk2XThIcDxJSXkcjxM8CylU"
+    "RyxIc0BJJC4qIk8iNzApV00IV0g0JSwInQkMLEs5QVYwBUVFBkRFNDEQjwIHGSpENEFfNgZMAfuEBCEaGSUG/tAEISMbIgsAAAUAGP/0A7kCqA"
+    "APABMAHwAvADsAyEuwCVBYQCYHDAIECQoCAAgEAGoABQUBYQIBAQEoTQ4BCAgDYQ0GCwMDAyMDThtLsBVQWEAsDAEECgEACQQAaQAHAAkIBwlq"
+    "AAUFAWECAQEBKE0OAQgIA2ENBgsDAwMjA04bQDQMAQQKAQAJBABpAAcACQgHCWoAAgIiTQAFBQFhAAEBKE0LAQMDI00OAQgIBmENAQYGKQZOWV"
+    "lAKzEwISAVFBAQAQA3NTA7MTspJyAvIS8bGRQfFR8QExATEhEJBwAPAQ8PCBYrEyImJjU0NjYzMhYWFRQGBgMBMwEDMjY1NCYjIgYVFBYBIiYm"
+    "NTQ2NjMyFhYVFAYGJzI2NTQmIyIGFRQW3TZaNTVaNjZaNTVaUwHTf/4sYSEuLiEgLi4CNzZaNTVaNjdZNTVZNyAvLyAgLy8BHjVZNjdZNjZZNz"
+    "ZZNf7iApz9ZAGULiAhLi4hIC7+YDZaNjdYNTVYNzZaNncuISAuLiAhLgAAAAMAGP/zAroCwgAiAC4AOACPS7ATUFhADzMyHRYVBwYFAiABAAUC"
+    "TBtADzMyHRYVBwYFAiABAwUCTFlLsBNQWEAiAAEABAIBBGkAAgIAYQMGAgAAKU0HAQUFAGEDBgIAACkAThtAHwABAAQCAQRpAAICA18AAwMjTQ"
+    "cBBQUAYQYBAAApAE5ZQBcwLwEALzgwOCooHx4aGQ8NACIBIggIFisFIiYmNTQ2NyYmNTQ2NjMyFhYVFAYHFzY2NzMGBgcXIycGBhM2NjU0JiMi"
+    "BhUUFgMyNjcnBgYVFBYBCkduPUtTIB03XjsxVzg6RF4THQl/DDggfbAuOWoJJiIoHxolHAIXNxx+LCc6DTpeNDZpIylMIjNMKy9QMCteKmweSC"
+    "tKgCqRNSMfAcIUMRYbJR0aEzT+nhERkBEyGiIzAAABACgBsgC2ApwAAwAZQBYCAQEBAF8AAAAiAU4AAAADAAMRAwgXKxMnMwc2Do4OAbLq6gAA"
+    "AQAj/18BSwKcAA0AGUAWAAAAIk0CAQEBJwFOAAAADQANFgMIFysXJiY1NDY3MwYGFRQWF7RCTzo0kDo3WkGhXOB9aMZWWMRsfN5bAAEAI/9fAU"
+    "sCnAANABlAFgAAACJNAgEBAScBTgAAAA0ADRYDCBcrFzY2NTQmJzMWFhUUBgcjQlk2O5A1OU9BoVvefGzEWFbGaH3gXAABADIBXwF/ApwADgAc"
+    "QBkODQwLCgkIBQQDAgEMAEkAAAAiAE4WAQgXKxMnNyc3FzUzFTcXBxcHJ55HO2AbYFheHF87RzsBXzNSH1MfZWUfUx9SM1EAAAAAAQA1AAACNQ"
+    "HwAAsAJ0AkAwEBBAEABQEAZwACAiVNBgEFBSMFTgAAAAsACxERERERBwgbKzM1IzUzNTMVMxUjFfXAwIDAwLiAuLiAuAAAAAABABj/bgDbALcA"
+    "DQA8tQEBAQABTEuwIVBYQAwAAAABXwIBAQEnAU4bQBEAAAEBAFkAAAABXwIBAQABT1lACgAAAA0ADSYDCBcrFzcmJjU0NjMyFhUUBwcuNSArOi"
+    "goOQZNkokINSIpODkpEhHEAAAAAQAYALgBXgE5AAMAHkAbAAABAQBXAAAAAV8CAQEAAU8AAAADAAMRAwgXKzc1IRUYAUa4gYEAAAABABj/9ADb"
+    "ALcACwAaQBcAAQEAYQIBAAApAE4BAAcFAAsBCwMIFisXIiY1NDYzMhYVFAZ6KDo6KCg5OQw6KCk4OCkoOgAAAAABAA8AAAGrApwAAwAZQBYAAA"
+    "AiTQIBAQEjAU4AAAADAAMRAwgXKzMBMwEPAQWX/v0CnP1kAAAAAAEAGP9fAVACnAAnADpANxwBAQIBTAACAAEFAgFpAAQEA2EAAwMiTQAFBQBh"
+    "BgEAACcATgEAJiQVExIQCgkIBwAnAScHCBYrBSImJjU1NCYjNTI2NTU0NjYzMxUjIgYVFRQGBgcVHgIVFRQWMzMVAR07Vi4XLy8XLlY7MyEfIh"
+    "sqGRkqGyIfIaEbR0FfLDR7MytgQUYbeBAceyoyGgcDBhoyK30cEHgAAAEALP9fAL4CnAADABlAFgAAACJNAgEBAScBTgAAAAMAAxEDCBcrFxEz"
+    "ESySoQM9/MMAAAABACL/XwFaApwAJwA1QDIKAQQDAUwAAwAEAAMEaQABAQJhAAICIk0AAAAFYQYBBQUnBU4AAAAnACYRFiEvIQcIGysXNTMyNj"
+    "U1NDY2NzUuAjU1NCYjIzUzMhYWFRUUFjMVIgYVFRQGBiMiIiAhGisYGCsaISAiNDxVLhcuLhcuVTyheBAcfSsyGgYDBxoyKnscEHgbRkFgKzN7"
+    "NCxfQUcbAAAAAAEAKACSAe0BcgAVAEWxBmREQDoTAQMCCAEAAQJMEgECSgcBAEkAAwEAA1kAAgABAAIBaQADAwBhBAEAAwBRAQAQDgwKBQMAFQ"
+    "EVBQgWK7EGAEQlIiYmIyIGFyc2NjMyFhYzMjYnFwYGAWcjOTQdEhkCaQU8RyY7MhgRGgNqBTqnHh4eMyZNWR4eHzElTVkAAAIALP9fAO8CBwAL"
+    "ABEANEAxEA0CAwIBTAQBAAABYQABAStNAAICA18FAQMDJwNODAwBAAwRDBEPDgcFAAsBCwYIFisTIiY1NDYzMhYVFAYDNTczFxWOKDo6KCg5OY"
+    "kpbykBRTgoKTk5KSg4/hqt/f2tAAAAAgAY/6kB9gI7ABoAIQAvQCwcGxkWFRMSDw4LCAEMAQABTAAAAQEAVwAAAAFfAgEBAAFPAAAAGgAaGQMI"
+    "FysXNSYmNTQ2Njc1MxUWFhcHJiYnETY3FwYGBxUnEQYGFRQW9GpyN2NCSTdlHX8JHhInE3wfZDRJHCUmV0wLjW5IbkQHP0AHOz4tFxoF/ukJIi"
+    "04NgdNygEMDT85O0AAAQAy//QCWAKnADkA20uwC1BYQBQVFAIBAy8BBgAmAQIJBjABCAkETBtAFxUUAgEDLwEGACYBBwYBAQkHMAEICQVMWUuw"
+    "C1BYQCUEAQEFAQAGAQBnAAMDAmEAAgIoTQAJCSNNBwEGBghhAAgIKQhOG0uwFVBYQCwABgAHAAYHgAQBAQUBAAYBAGcAAwMCYQACAihNAAkJI0"
+    "0ABwcIYQAICCkIThtALwAGAAcABgeAAAkHCAcJCIAEAQEFAQAGAQBnAAMDAmEAAgIoTQAHBwhhAAgIKQhOWVlADjg2JSEnERUlJxEWCggfKxcn"
+    "NjY1NCcjNTMmJjU0PgIzMhYXByYmIyIGFRQWFzMVIxYVFAYHNjYzMhYzMjY3FwYGIyImJiMiBmk3O0AKcUsQGytJWi5Xhx2IC0IkKDYgEKB+Bz"
+    "4rFSoVJkofGzMZLCJNMSNDQSEWRQx0HUA2FxVJH0MlL0MqFEtEMichJCAgOx9JEhYqRxsMBxUQD3kREhISDAACADUASwIfAjUAIAAsAEdARBQT"
+    "EQsJCAYDACAcGhkCAQYBAgJMEgoCAEobAQFJAAAAAwIAA2kEAQIBAQJZBAECAgFhAAECAVEiISgmISwiLC4tBQgYKzcnNyYmNTQ2Nyc3FzY2Mz"
+    "IWFzcXBxYVFAYHFwcnBiMiJzcyNjU0JiMiBhUUFmk0QxMWFhNDNEMbQCMkPxtDNEMoFRNDNEM3R0c3fik6OikpOjpLNEMbQCQjPxtDNEMUFRUU"
+    "QzRDN0YkQBtDNEMoKE87KSk5OSkpOwAAAQAKAAACpQKbABYAPkA7CwEDBAFMBgEDBwECAQMCaAgBAQkBAAoBAGcFAQQEIk0LAQoKIwpOAAAAFg"
+    "AWFRQRERESEREREREMCB8rITUjNTM1IzUzAzMTEzMDMxUjFTMVIxUBCYGBgXHvuJWVue9ygoKCS0o/SgF9/wABAP6DSj9KSwAAAgAs/18ArAKc"
+    "AAMABwAsQCkEAQEBAF8AAAAiTQACAgNfBQEDAycDTgQEAAAEBwQHBgUAAwADEQYIFysTETMRAxEzESyAgIABZgE2/sr9+QE3/skAAgAV/1MCJw"
+    "KoADcARAA3QDQfAQMCPzEgFAQDBgEDAkwAAwMCYQACAihNAAEBAGEEAQAALQBOAQAlIxwaCAYANwE3BQgWKwUiJic3FhYzMjY1NCYnJyYmNTQ2"
+    "NyYmNTQ2NjMyFhYXBy4CIyIGFRQWFxcWFhUUBgcWFhUUBgYTNjY1NCYnJwYVFBYXARVRbReCCS0hISUmJHNDSjAmEhU7YjkoUEMUggMPIBweIi"
+    "EcekhPMSwVFzplDRQWKyJuKSIbrUpALyIiGxYXJBE4IFI4JkEXFzUeMkQjFDErLwcVEBIQEBsOPCNKOSlFGBY2ITZQLAFlCRUQFx0QNhQZFBsO"
+    "AAIAOwJCAYkCzwALABcAM7EGZERAKAMBAQAAAVkDAQEBAGEFAgQDAAEAUQ0MAQATEQwXDRcHBQALAQsGCBYrsQYARBMiJjU0NjMyFhUUBjMiJj"
+    "U0NjMyFhUUBoIdKiodHSkppR0qKh0dKCgCQikdHSoqHR0pKR0dKiodHSkAAAAAAwA1//QC6QKnABMAJwBBAF+xBmREQFQ/PjMyBAcGAUwAAQAD"
+    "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"
+    "kndT55SCVh0OIBPy0rQ/71Lj0/LC0/Pgw4dFpaczciIyEkTodYNDMUESw6NUMiIQE3MDEu9EJOTkBATk5CAP//AAUAAAKtA3MCJgAPAAAABwFW"
+    "AJQAAP//AAUAAAKtA1ECJgAPAAABBwCrAHsAoAAIsQIBsKCwNSsAAP//AAUAAAKtA2MCJgAPAAABBwCSAHcAlAAIsQICsJSwNSsAAP//AAUAAA"
+    "KtA10CJgAPAAABBwBHAMUAPQAIsQICsD2wNSsAAP//AAUAAAKtA3UCJgAPAAAABwFfAMYAAP//AAUAAAKtA3UCJgAPAAAABwFNARMAAP//AAUA"
+    "AAKtA00CJgAPAAABBwBbAI4AsQAIsQIBsLGwNSsAAP//ABj/9AIIApwCJgApAAAABwFjAIcAAP//ABj/9AIIAtgCJgApAAAABwFeAJIAAP//AB"
+    "j/9AIIAtYCJgApAAAABgFVWAAAAP//ABj/9AIIArECJgApAAAABgFvZAAAAP//ABj/9AIIAs8CJgApAAAABgFYdgAAAP//ABj/9AIIAyACJgAp"
+    "AAAABwFoAJgAAP//ABj/9AIIAtcCJgApAAAABwFMANkAAP//ACP/RQKLAqgCJgARAAAABwFUAPkAAP//ABj/RQH2Af4CJgArAAAABwFUAKcAAP"
+    "//ACwAAAIuA3UCJgATAAAABwFfAJwAAP//ACwAAAIuA3UCJgATAAAABwFNAOkAAP//ACwAAAIuA3MCJgATAAAABgFWagAAAP//ACwAAAIuA2MC"
+    "JgATAAABBwCSAE0AlAAIsQECsJSwNSsAAP//ABj/9AIlAtgCJgAtAAAABwFeAJEAAP//ABj/9AIlAtcCJgAtAAAABwFMANgAAP//ABj/9AIlAt"
+    "YCJgAtAAAABgFVVwAAAP//ABj/9AIlAs8CJgAtAAAABgFYdQAAAP//ADkAAAGRA3UCJgAXAAAABgFfVAAAAP//ADkAAAGRA3UCJgAXAAAABwFN"
+    "AKEAAP//ACIAAAGrA3MCJgAXAAAABgFWIgAAAP//ADkAAAGRA2MCJgAXAAABBwCSAAUAlAAIsQECsJSwNSsAAP//ABYAAAEPAtgCJgFiAAAABg"
+    "FeFgAAAP//ABgAAAEtAtcCJgFiAAAABgFMXQAAAP///9wAAAFlAtYCJgFiAAAABgFV3AAAAP////oAAAFIAs8CJgFiAAAABgFY+gAAAP//ACwA"
+    "AAKQA1ECJgAcAAABBwCrAI8AoAAIsQEBsKCwNSsAAP//ACP/9ALZA3UCJgAdAAAABwFfAOsAAP//ACP/9ALZA3UCJgAdAAAABwFNATgAAP//AC"
+    "P/9ALZA3MCJgAdAAAABwFWALkAAP//ACP/9ALZA1ECJgAdAAABBwCrAKAAoAAIsQIBsKCwNSsAAP//ACP/9ALZA2MCJgAdAAABBwCSAJwAlAAI"
+    "sQICsJSwNSsAAP//ACz/9AJrA3UCJgAjAAAABwFfALkAAP//ACz/9AJrA3UCJgAjAAAABwFNAQYAAP//ACz/9AJrA3MCJgAjAAAABwFWAIcAAP"
+    "//ACz/9AJrA2MCJgAjAAABBwCSAGoAlAAIsQECsJSwNSsAAP//AAoAAAKlA3UCJgAnAAAABwFNARIAAP//ADIAAAIKArECJgA2AAAABgFveAAA"
+    "AP//ABj/9AIlAtgCJgA3AAAABwFeAJQAAP//ABj/9AIlAtcCJgA3AAAABwFMANsAAP//ABj/9AIlAtYCJgA3AAAABgFVWgAAAP//ABj/9AIlAr"
+    "ECJgA3AAAABgFvZgAAAP//ABj/9AIlAs8CJgA3AAAABgFYeAAAAP//ADL/9AIHAtgCJgA9AAAABwFeAJIAAP//ADL/9AIHAtcCJgA9AAAABwFM"
+    "ANkAAP//ADL/9AIHAtYCJgA9AAAABgFVWAAAAP//ADL/9AIHAs8CJgA9AAAABgFYdgAAAP//AAD/XwIGAtcCJgBBAAAABwFMAMAAAP//AAD/Xw"
+    "IGAs8CJgBBAAAABgFYXQAAAP//ABn/9AJUA20CJgAhAAABBwBEAEYAnQAIsQEBsJ2wNSsAAP//ABX/9AH7AtACJgA7AAAABgFRRwAAAP//AAoA"
+    "AAKlA2MCJgAnAAABBwCSAHYAlAAIsQECsJSwNSsAAP//ACAAAAJNA20CJgAoAAABBwBEAE0AnQAIsQEBsJ2wNSsAAP//AB4AAAHwAtACJgBCAA"
+    "AABgFRRwAAAAACAA0AAALiApwAEAAhADdANAYBAQcBAAQBAGcABQUCXwACAiJNAAQEA18IAQMDIwNOAAAhIB8eHRsTEQAQAA8hEREJCBkrMxEj"
+    "NTMRMzIeAhUUDgIjJzMyPgI1NC4CIyMVMxUjg3Z23FKNaTs7aY1SPkErTz8kJD9PK0FNTQETiQEAIU2BX2CATSGFDilQQkJRKQ99iQAA//8AHv"
+    "/0AlsCqAAGAAXxAAABAGUAAAIUApwADQBQS7AqUFhAGgACAAEAAgFnAAMDFE0EAQAABV8GAQUFFQVOG0AaAAMCA4UAAgABAAIBZwQBAAAFXwYB"
+    "BQUVBU5ZQA4AAAANAA0RExEREQcHGyszNTMRIzUyNjY3MxEzFWWYmDVGLxJzgHwBRHsLKS394HwA//8APAAAAj0CqAAGAAcaAP//ADj/9AJBAq"
+    "gABgAIFwD//wAgAAACWQKcAAYACQkA//8ANv/0AkICnAAGAAoNAP//ADP/9AJCAqgCBgALAAD//wBCAAACNgKcAAYADDMA//8AKf/0Ak4CqAAG"
+    "AA0DAP//AE0AAAIrAqcABgAOJwD//wAFAAACrQNTAiYADwAAAQcARQCQAKIACLECAbCisDUrAAD//wAY//QCCAKxAiYAKQAAAAcBTgCNAAD//w"
+    "AF/1ICrQKcAiYADwAAAAcBZwGxAAD//wAY/1ICCAH+AiYAKQAAAAcBZgEpAAD//wAsAAACLgNNAiYAEwAAAQcAWwBkALEACLEBAbCxsDUrAAD/"
+    "/wAY//QCJQKcAiYALQAAAAcBYwCGAAD//wAsAAACLgNjAiYAEwAAAQcARgDKAJQACLEBAbCUsDUrAAD//wAY//QCJQLPAiYALQAAAAcBWgDVAA"
+    "D//wAs/1ICLgKcAiYAEwAAAAcBZwEtAAAAAgAY/1ICJQH+ACkAMABNQEoZAQMCGgcCBAMnAQAEA0wAAwIEAgMEgAAFAAIDBQJnAAYGAWEAAQEr"
+    "TQAEBABiBwEAAC0ATgEALy0rKiQiFxUTEg8NACkBKQgIFisFIiYmNTQ2NyYmNTQ2NjMyFhYHIRYWMzI2NxcGBgcGBhUUFjMyNjcVBgYDMyYmIy"
+    "IGAUg2PhojF2N5SXlIUnU8Bf6RBEUqIzMOeRY6ISI2HhAPHAYLMariAUAsK0OuHSkTHCYLDohtT3RATYdYNDQVECwgLQ4QJhYSDAgBSwQGAdow"
+    "MS4AAAD//wAsAAACLgNtAiYAEwAAAQcARABFAJ0ACLEBAbCdsDUrAAD//wAY//QCJQLQAiYALQAAAAYBUVcAAAD//wAj//QC2QODAiYAHQAAAQ"
+    "cAqgCpAKwACLECArCssDUrAAD//wAY//QCJQLXAiYANwAAAAcBYACBAAD//wA5AAABkQNNAiYAFwAAAQcAWwAcALEACLEBAbCxsDUrAAD//wAL"
+    "AAABNgKcAiYBYgAAAAYBYwsAAAD//wA5/1IBkQKcAiYAFwAAAAYBZ24AAAD//wAY/1IBHQL2AiYAMQAAAAYASAMAAAD//wAj//QCiwN1AiYAEQ"
+    "AAAAcBTQEfAAD//wAY//QB9gLXAiYAKwAAAAcBTADUAAD//wAj//QCiwNjAiYAEQAAAQcARgEAAJQACLEBAbCUsDUrAAD//wAY//QB9gLPAiYA"
+    "KwAAAAcBWgDRAAD//wAZ//QCVAN1AiYAIQAAAAcBTQDqAAD//wAV//QB+wLXAiYAOwAAAAcBTADIAAD//wAs//QCawNNAiYAIwAAAQcAWwCBAL"
+    "EACLEBAbCxsDUrAAD//wAy//QCBwKcAiYAPQAAAAcBYwCHAAD//wAs//QCawOeAiYAIwAAAQcARwC4AH4ACLEBArB+sDUrAAD//wAy//QCBwMg"
+    "AiYAPQAAAAcBaACYAAD//wAs//QCawODAiYAIwAAAQcAqgB3AKwACLEBArCssDUrAAD//wAy//QCGgLXAiYAPQAAAAYBYH8AAAD//wAs/1ICaw"
+    "KcAiYAIwAAAAcBZwDbAAAAAQAy/1ICCAHwACoAPkA7KCcRAwACHAEFBAJMAwEBASVNAAICAGIGAQAAKU0ABAQFYQAFBS0FTgEAIB4ZFxAPDAoG"
+    "BQAqASoHCBYrFyImJjURMxEUFhYzMjY1ETMRMwYGFRQWMzI2NxUGBiMiJiY1NDY2NycGBt5CSx+YByAlMCiZASI9HhAPHAYLMRM2PhobKBQUFk"
+    "EMMV5DASr+/CM8IzxFAQX+EBEhEhIMCAFLBAYdKRMWJBgFRCUtAP//ACwAAAKQA3UCJgAcAAAABwFNAScAAP//ADIAAAIKAtcCJgA2AAAABwFM"
+    "AO0AAP//ACwAAAKQA20CJgAcAAABBwBEAIMAnQAIsQEBsJ2wNSsAAP//ADIAAAIKAtACJgA2AAAABgFRbAAAAP//ACAAAAJNA3UCJgAoAAAABw"
+    "FNAPEAAP//AB4AAAHwAtcCJgBCAAAABwFMAMgAAP//ACAAAAJNA2MCJgAoAAABBwBGANIAlAAIsQEBsJSwNSsAAP//AB4AAAHwAs8CJgBCAAAA"
+    "BwFaAMUAAAACAA8AAALVApwAEwAXADtAOAUDAgELBgIACgEAZwAKAAgHCghnBAECAiJNDAkCBwcjB04AABcWFRQAEwATERERERERERERDQgfKz"
+    "MRIzUzNTMVITUzFTMVIxEjESERESE1IUs8PJ4BE547O57+7QET/u0B8GJKSkpKYv4QARL+7gGdUwABAA0AAAJDAroAHAA7QDgLAQcFAUwDAQEE"
+    "AQAFAQBnAAcHBWEABQUrTQACAgZfCQgCBgYjBk4AAAAcABwkEyMREREREQoIHiszESM1MzUzFTMVIxU2NjMyFhURIxE0JiYjIgYVFWteXph7ex"
+    "FPOWBHmAgfJTAsAitOQUFOfRw0a2X+0gEIIzojRUT///8AI//0AqsDUwImABUAAAEHAEUAqQCiAAixAQGworA1KwAA//8AGP81AiICsQImAC8A"
+    "AAAHAU4AmQAA//8AI//0AqsDYwImABUAAAEHAEYBDQCUAAixAQGwlLA1KwAA//8AGP81AiICzwImAC8AAAAHAVoA4gAA//8AGP81AiIDBgImAC"
+    "8AAAEPAVcBsgILwAAACbECAbgCC7A1KwAAAP//ACz/BQIKApwCJgAaAAAABwFXAIgAAP//ACL/BQE3ApwCJgA0AAAABgFXIgAAAP//AA8AAAJa"
+    "A20CJgAiAAABBwBEAEsAnQAIsQEBsJ2wNSsAAP//ADIAAAFwArIAJgA0AAABBwFSANUAAgAIsQEBsAKwNSsAAP//ACwAAAIKArQCJgAaAAABBw"
+    "FSATMABAAIsQEBsASwNSsAAP//AA0AAAGeAucCJgA8AAABBwFSAQMANwAIsQEBsDewNSsAAP//ACz/BQKQApwCJgAcAAAABwFXAL0AAP//ADL/"
+    "BQIKAf4CJgA2AAAABwFXAJkAAP//ACwAAAJ9A3UCJgAgAAAABwFNAO0AAP//ADIAAAFpAtcCJgA6AAAABwFMAJkAAP//ACwAAAJ9A20CJgAgAA"
+    "ABBwBEAEkAnQAIsQIBsJ2wNSsAAP//ABgAAAGhAtACJgA6AAAABgFRGAAAAP//AA0AAALiApwCBgD4AAAAAgAY//QCZAK6AB0AKQDPS7AVUFhA"
+    "CgsBCQEbAQAIAkwbQAoLAQkBGwEHCAJMWUuwE1BYQCgABAMDBHAFAQMGAQIBAwJoAAkJAWEAAQErTQsBCAgAYQcKAgAAKQBOG0uwFVBYQCcABA"
+    "MEhQUBAwYBAgEDAmgACQkBYQABAStNCwEICABhBwoCAAApAE4bQCsABAMEhQUBAwYBAgEDAmgACQkBYQABAStNAAcHI00LAQgIAGEKAQAAKQBO"
+    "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"
+    "FAYGAQInIBMWDhAYA1kJPzUgJyEUDhMKEhITFyEzAjkQCgwREDc8FBULChQXERMlGAAA//8AAALZAXIDUQEHAKv/2wCgAAixAAGwoLA1KwAAAA"
+    "0AogADAAEECQAAAGIAAAADAAEECQABACoAYgADAAEECQACAAgAjAADAAEECQADAEgAlAADAAEECQAEADQA3AADAAEECQAFAEYBEAADAAEECQAG"
+    "ADIBVgADAAEECQAIACIBiAADAAEECQAJAHoBqgADAAEECQALAEICJAADAAEECQAMAC4CZgADAAEECQANASIClAADAAEECQAOADYDtgBDAG8AcA"
+    "B5AHIAaQBnAGgAdAAgADIAMAAyADAAIABCAHIAYQBpAGwAbABlACAASQBuAHMAdABpAHQAdQB0AGUAIABvAGYAIABBAG0AZQByAGkAYwBhACwA"
+    "IABJAG4AYwAuAEEAdABrAGkAbgBzAG8AbgAgAEgAeQBwAGUAcgBsAGUAZwBpAGIAbABlAEIAbwBsAGQAMQAuADAAMAA2ADsATgBPAE4ARQA7AE"
+    "EAdABrAGkAbgBzAG8AbgBIAHkAcABlAHIAbABlAGcAaQBiAGwAZQAtAEIAbwBsAGQAQQB0AGsAaQBuAHMAbwBuACAASAB5AHAAZQByAGwAZQBn"
+    "AGkAYgBsAGUAIABCAG8AbABkAFYAZQByAHMAaQBvAG4AIAAxAC4AMAAwADYAOwAgAHQAdABmAGEAdQB0AG8AaABpAG4AdAAgACgAdgAxAC4AOA"
+    "AuADMAKQBBAHQAawBpAG4AcwBvAG4ASAB5AHAAZQByAGwAZQBnAGkAYgBsAGUALQBCAG8AbABkAEIAcgBhAGkAbABsAGUAIABJAG4AcwB0AGkA"
+    "dAB1AHQAZQBFAGwAbABpAG8AdAB0ACAAUwBjAG8AdAB0ACwAIABNAGUAZwBhAG4AIABFAGkAcwB3AGUAcgB0AGgALAAgAEwAaQBuAHUAcwAgAE"
+    "IAbwBtAGEAbgAsACAAVABoAGUAbwBkAG8AcgBlACAAUABlAHQAcgBvAHMAawB5AGgAdAB0AHAAcwA6AC8ALwB3AHcAdwAuAEIAcgBhAGkAbABs"
+    "AGUASQBuAHMAdABpAHQAdQB0AGUALgBvAHIAZwAvAGgAdAB0AHAAOgAvAC8AaABlAGwAbABvAGEAcABwAGwAaQBlAGQALgBjAG8AbQBUAGgAaQ"
+    "BzACAARgBvAG4AdAAgAFMAbwBmAHQAdwBhAHIAZQAgAGkAcwAgAGwAaQBjAGUAbgBzAGUAZAAgAHUAbgBkAGUAcgAgAHQAaABlACAAUwBJAEwA"
+    "IABPAHAAZQBuACAARgBvAG4AdAAgAEwAaQBjAGUAbgBzAGUALAAgAFYAZQByAHMAaQBvAG4AIAAxAC4AMQAuACAAVABoAGkAcwAgAGwAaQBjAG"
+    "UAbgBzAGUAIABpAHMAIABhAHYAYQBpAGwAYQBiAGwAZQAgAHcAaQB0AGgAIABhACAARgBBAFEAIABhAHQAOgAgAGgAdAB0AHAAcwA6AC8ALwBz"
+    "AGMAcgBpAHAAdABzAC4AcwBpAGwALgBvAHIAZwAvAE8ARgBMAGgAdAB0AHAAcwA6AC8ALwBzAGMAcgBpAHAAdABzAC4AcwBpAGwALgBvAHIAZw"
+    "AvAE8ARgBMAAAAAgAAAAAAAP+yADkAAAAAAAAAAAAAAAAAAAAAAAAAAAFxAAABAgEDAAMBBAATABQAFQAWABcAGAAZABoAGwAcACQAJQAmACcA"
+    "KAApACoAKwAsAC0ALgAvADAAMQAyADMANAA1ADYANwA4ADkAOgA7ADwAPQBEAEUARgBHAEgASQBKAEsATABNAE4ATwBQAFEAUgBTAFQAVQBWAF"
+    "cAWABZAFoAWwBcAF0A2ADhANsA3ADdAOAAtgC3AMQAtAC1AMUAggDCAIcAqwDGAL4AvwC8AJ0AqQCkAIoA2gCDAJMBBQEGAI0BBwCIAMMA3gEI"
+    "AJ4AqgD1APQA9gAfACAAIQAiACMAHQAeAD4APwBAAEEAQgBDAAQABQAGAAcACAAJAAoACwAMAA0ADgAPABAAEQASAF4AXwBgAGEAowCEAIUAvQ"
+    "CWAOgAhgCOAIsAogCJAJAApgCcAKcAjwCUAJUAuQCZAO8BCQEKAKUAkgELAQwAmAENAJoAmwDfANkAsgCzAIwBDgDiAOMAoQCRAO0AoADqAO4A"
+    "8AC4ALAAsQDHAK4AYgBjAK0AyQEPARAAagBrAG0AbABuAGkAZABvAMsAZQDIAMoAcQBwAHIAcwDPAMwAzQDOAHUAdAB2AHcAZgDTANAA0QCvAG"
+    "cA1gDUANUAaADrAHgAegB5AHsAfQB8AH8AfgCAAIEA7AC6AOQA5QC7AOYA5wDpAREBEgETARQBFQEWARcBGAEZARoBGwEcAR0BHgEfASABIQEi"
+    "ASMBJAElASYBJwEoASkBKgErASwA/QD+AS0BLgEvATABMQEyATMBNAE1ATYBNwE4ATkBOgE7ATwBPQE+AT8BQAFBAUIA+AD5AUMBRAFFAUYBRw"
+    "FIAUkBSgFLAUwBTQFOAU8BUAFRAVIBAQFTAVQBVQFWAVcA/wEAAPsA/AFYAVkBWgFbAVwBXQFeAV8BYAFhAWIBYwFkAWUBZgFnAWgBaQFqAWsB"
+    "bAFtAW4BbwFwANcBcQFyAXMBdAF1AXYBdwF4AXkBegF7AXwBfQF+BE5VTEwCQ1IHdW5pMDBBMAd1bmkwMEIyB3VuaTAwQjMHdW5pMDNCQwd1bm"
+    "kwMEI5B3VuaTIyMTUHdW5pMjIxOQd1bmkwM0E5CWVzdGltYXRlZAd1bmkwMzk0B3VuaTIxMTMHQW1hY3JvbgdhbWFjcm9uB3plcm8udGYGb25l"
+    "LnRmBnR3by50Zgh0aHJlZS50Zgdmb3VyLnRmB2ZpdmUudGYGc2l4LnRmCHNldmVuLnRmCGVpZ2h0LnRmB25pbmUudGYGQWJyZXZlBmFicmV2ZQ"
+    "dBb2dvbmVrB2FvZ29uZWsHRW1hY3JvbgdlbWFjcm9uCkVkb3RhY2NlbnQKZWRvdGFjY2VudAdFb2dvbmVrB2VvZ29uZWsGRWNhcm9uBmVjYXJv"
+    "bg1PaHVuZ2FydW1sYXV0DW9odW5nYXJ1bWxhdXQHSW1hY3JvbgdpbWFjcm9uB0lvZ29uZWsHaW9nb25lawpDZG90YWNjZW50CmNkb3RhY2Nlbn"
+    "QGU2FjdXRlBnNhY3V0ZQdVbWFjcm9uB3VtYWNyb24FVXJpbmcFdXJpbmcNVWh1bmdhcnVtbGF1dA11aHVuZ2FydW1sYXV0B1VvZ29uZWsHdW9n"
+    "b25lawZOYWN1dGUGbmFjdXRlBk5jYXJvbgZuY2Fyb24GWmFjdXRlBnphY3V0ZQpaZG90YWNjZW50Cnpkb3RhY2NlbnQESGJhcgRoYmFyCkdkb3"
+    "RhY2NlbnQKZ2RvdGFjY2VudAd1bmkwMTIzB3VuaTAxM0IHdW5pMDEzQwZUY2Fyb24GbGNhcm9uBkxjYXJvbgZ0Y2Fyb24HdW5pMDE0NQd1bmkw"
+    "MTQ2BlJhY3V0ZQZyYWN1dGUGUmNhcm9uBnJjYXJvbgZEY3JvYXQGRGNhcm9uBmRjYXJvbgd1bmkwMTM2B3VuaTAxMzcHdW5pMDEyMgd1bmkwMj"
+    "E4B3VuaTAxNjIHdW5pMDIxQQlhY3V0ZWNvbWIOYWN1dGVjb21iLmNhc2UHdW5pMDMwNgx1bmkwMzA2LmNhc2UJY2Fyb24uYWx0B3VuaTAzMEML"
+    "dW5pMDMwQy5hbHQMdW5pMDMwQy5jYXNlB3VuaTAzMjcHdW5pMDMwMgx1bmkwMzAyLmNhc2UHdW5pMDMyNgd1bmkwMzA4DHVuaTAzMDguY2FzZQ"
+    "d1bmkwMzA3DHVuaTAzMDcuY2FzZQRFdXJvB3VuaTIwNzQJZ3JhdmVjb21iDmdyYXZlY29tYi5jYXNlB3VuaTAzMEIMdW5pMDMwQi5jYXNlB3Vu"
+    "aTAzMDQMdW5pMDMwNC5jYXNlB3VuaTAwQjUHdW5pMDMyOAx1bmkwMzI4LmNhc2UHdW5pMDMwQQx1bmkwMzBBLmNhc2UHdW5pMDIxOQd1bmkwME"
+    "FEB3RjZWRpbGwHdW5pMDE2Mwd1bmkwMjFCCXRpbGRlY29tYg50aWxkZWNvbWIuY2FzZQABAAH//wAPAAEAAgAOAAAAAAAAALQAAgAbAA8ADwAB"
+    "ABEAEwABABUAFwABABkAGgABABwAHQABACAAIwABACcAKQABACsALQABAC8AMAABADMANwABADoAPQABAEEAQgABALwA+AABAQMBEwABARUBIQ"
+    "ABASMBKwABAS0BPgABAUABSwABAUwBTwADAVEBWwADAV4BYQADAWIBYgABAWMBZAADAWYBaQADAWoBagABAWwBbgABAW8BcAADAAEAAgAAAAwA"
+    "AAAUAAEAAgFUAVcAAQAWAUwBTQFOAU8BUQFTAVUBVgFYAVkBWgFbAV4BXwFgAWEBYwFkAWgBaQFvAXAAAQAAAAoALgBWAANERkxUABRncmVrAB"
+    "RsYXRuABQABAAAAAD//wADAAAAAQACAANrZXJuABRtYXJrABpta21rACAAAAABAAAAAAABAAEAAAACAAIAAwAEAAoVRCBeIKQAAgAIAAIACg0E"
+    "AAEBFgAEAAAAhgIKAhACFgIkAioCNAJWAnAMTAJ+DJQMcALoA1YMiAN4A84MEAyUBNgFXgy6DMAFqAcWCFAMOgy0CZIMegyOCZgMtAmmCawKtg"
+    "y0DLQLLAzmDPAMMAuqC7wMMAvyC/4L+AxwC/4L/gwQDHoMlAxwDHoMTAxMDEwMTAxMDEwMTAy0DLQMtAy0DLQMtAy0DLQMcAxwDHAMcAx6DHoM"
+    "egx6DIgMiAyIDIgMKgyUDJQMlAyUDJQMOgy0DDAMMAy6DOYMOgyUDEwMtAxMDGYMcAx6DHAMegxwDHoMcAx6DIgMiAy0DLQMugzmDLQMtAzADK"
+    "oM8Ay0DJQMjgyUDKoMtAy6DOYMugzADMAM5gzwDPAAAgAoAAYABwAAAAkAEAACABIAFQAKABcAGgAOAB0AHwASACEAIgAVACQAJwAXACsAMAAb"
+    "ADIANgAhADoAPAAmAD4AQQApAH8AfwAtAIQAhAAuAIYAhgAvAJYAlgAwAKwArQAxALAAsAAzALUAtgA0ALoAyQA2AMsA1wBGANsA2wBTAN0A4Q"
+    "BUAOYA5wBZAPEA9QBbAPgA+ABgAQMBDgBhAREBEQBtARMBEwBuARYBFgBvARgBGgBwASQBJABzASYBJgB0ATQBNQB1ATcBNwB3ATkBOQB4AT4B"
+    "QQB5AUYBSwB9AWoBagCDAWwBbACEAW4BbgCFAAEAgAAQAAEACf/4AAMACQAUAA7/6gBc/7QAAQAO/+UAAgAG/+kAB//tAAgACf/bAAwAJAAN/9"
+    "EAUwAfAHwAHwCE/8kArP/JAK3/yQAGAAb/5AAM/+0ADv/pAFP/5wBc/+QAfP/nAAMACf/pAAz/7QAN/+kAGgAP/+0AJP/tACb/7QAn/+QAKf/y"
+    "ALX/8gC8/+0Avf/tAL7/7QC//+0AwP/tAMH/7QDC/+0Aw//yAMT/8gDF//IAxv/yAMf/8gDI//IAyf/yAOb/5AD1/+QBA//tAQT/8gEF/+0BBv"
+    "/yABsAD//aABj/4AAiABcAKf/qAJb/jgC1/+oAvP/aAL3/2gC+/9oAv//aAMD/2gDB/9oAwv/aAMP/6gDE/+oAxf/qAMb/6gDH/+oAyP/qAMn/"
+    "6gED/9oBBP/qAQX/2gEG/+oBNAAXAUoAFwFLABcACAAi/+0AJP/kACf/0QDm/9EA9f/RATT/7QFK/+0BS//tABUAD//kACn/7wC1/+8AvP/kAL"
+    "3/5AC+/+QAv//kAMD/5ADB/+QAwv/kAMP/7wDE/+8Axf/vAMb/7wDH/+8AyP/vAMn/7wED/+QBBP/vAQX/5AEG/+8AQgAR/9EAFf/RAB3/0QAf"
+    "/9EAK//fACz/3wAt/98AMf/IADf/3wA5/98APf/VAD7/zgA//84AQf/OALL/3wC2/98Auv/RALv/3wDK/9EAy//fAND/3wDR/98A0v/fANP/3w"
+    "DY/8gA2f/IANr/yADb/8gA3f/RAN7/0QDf/9EA4P/RAOH/0QDo/98A6f/fAOr/3wDr/98A7P/fAO3/1QDu/9UA7//VAPD/1QDx/84A8v/OAQj/"
+    "3wEK/98BDP/fAQ7/3wES/8gBFP/IARX/0QEW/98BF//RARj/3wEc/9UBHv/VASD/1QEi/9UBLf/RAS//0QE//98BQf/fAUT/0QFF/9EBRv/fAW"
+    "L/yAAhAA//rgAY/70AJv/jACf/7QAo/+0AKf/kADv/7QC1/+QAvP+uAL3/rgC+/64Av/+uAMD/rgDB/64Awv+uAMP/5ADE/+QAxf/kAMb/5ADH"
+    "/+QAyP/kAMn/5ADm/+0A9P/tAPX/7QD2/+0BA/+uAQT/5AEF/64BBv/kARr/7QFI/+0Bav/tABIADwAcACYAEwAn/9oAQgATALwAHAC9ABwAvg"
+    "AcAL8AHADAABwAwQAcAMIAHADm/9oA9f/aAPcAEwEDABwBBQAcASgAEwEqABMAWwAP/70AEf/kABX/5AAY/9oAHf/kAB//5AAiACYAJAATACUA"
+    "EwAnABMAKf/aACv/0QAs/9EALf/RAC//0QA1/+0ANv/tADf/0QA5/9EAO//tAJb/ogCy/9EAtf/aALb/0QC6/+QAu//RALz/vQC9/70Avv+9AL"
+    "//vQDA/70Awf+9AML/vQDD/9oAxP/aAMX/2gDG/9oAx//aAMj/2gDJ/9oAyv/kAMv/0QDQ/9EA0f/RANL/0QDT/9EA3f/kAN7/5ADf/+QA4P/k"
+    "AOH/5ADmABMA5//tAOj/0QDp/9EA6v/RAOv/0QDs/9EA9P/tAPUAEwED/70BBP/aAQX/vQEG/9oBCP/RAQr/0QEM/9EBDv/RARX/5AEW/9EBF/"
+    "/kARj/0QEa/+0BJP/tASb/7QEt/+QBLv/RAS//5AEw/9EBMf/RATQAJgE5/+0BP//RAUH/0QFE/+QBRf/kAUb/0QFI/+0BSgAmAUsAJgFq/+0A"
+    "TgAP/9EAEf/tABX/7QAY/+QAHf/tAB//7QAiABwAJAATACcADgAp/+QAK//pACz/6QAt/+kAL//kADf/6QA5/+kAsv/pALX/5AC2/+kAuv/tAL"
+    "v/6QC8/9EAvf/RAL7/0QC//9EAwP/RAMH/0QDC/9EAw//kAMT/5ADF/+QAxv/kAMf/5ADI/+QAyf/kAMr/7QDL/+kA0P/pANH/6QDS/+kA0//p"
+    "AN3/7QDe/+0A3//tAOD/7QDh/+0A5gAOAOj/6QDp/+kA6v/pAOv/6QDs/+kA9QAOAQP/0QEE/+QBBf/RAQb/5AEI/+kBCv/pAQz/6QEO/+kBFf"
+    "/tARb/6QEX/+0BGP/pAS3/7QEu/+QBL//tATD/5AEx/+QBNAAcAT//6QFB/+kBRP/tAUX/7QFG/+kBSgAcAUsAHABQABH/5AAV/+QAHf/kAB//"
+    "5AAp/+0AK//uACz/7gAt/+4AL//tADH/6wA3/+4AOf/uAD3/5AA+/+0AQf/tALL/7gC1/+0Atv/uALr/5AC7/+4Aw//tAMT/7QDF/+0Axv/tAM"
+    "f/7QDI/+0Ayf/tAMr/5ADL/+4A0P/uANH/7gDS/+4A0//uANj/6wDZ/+sA2v/rANv/6wDd/+QA3v/kAN//5ADg/+QA4f/kAOj/7gDp/+4A6v/u"
+    "AOv/7gDs/+4A7f/kAO7/5ADv/+QA8P/kAPH/7QDy/+0BBP/tAQb/7QEI/+4BCv/uAQz/7gEO/+4BEv/rART/6wEV/+QBFv/uARf/5AEY/+4BHP"
+    "/kAR7/5AEg/+QBIv/kAS3/5AEu/+0BL//kATD/7QEx/+0BP//uAUH/7gFE/+QBRf/kAUb/7gFi/+sAAQAyABEAAwAn/9EA5v/RAPX/0QABADIA"
+    "LABCAA8AHAAR/+0AFf/tAB3/7QAf/+0AK//jACz/4wAt/+MAMf/0ADf/4wA5/+MAPP/0ALL/4wC2/+MAuv/tALv/4wC8ABwAvQAcAL4AHAC/AB"
+    "wAwAAcAMEAHADCABwAyv/tAMv/4wDQ/+MA0f/jANL/4wDT/+MA2P/0ANn/9ADa//QA2//0AN3/7QDe/+0A3//tAOD/7QDh/+0A6P/jAOn/4wDq"
+    "/+MA6//jAOz/4wEDABwBBQAcAQj/4wEK/+MBDP/jAQ7/4wES//QBFP/0ARX/7QEW/+MBF//tARj/4wEt/+0BL//tATf/9AE//+MBQf/jAUT/7Q"
+    "FF/+0BRv/jAWL/9AFs//QBbv/0AB0AJgATACkAFgAx/+UAOAAMAEr/5wBLABkATf/nAE4AGQBSABkAgwAZAIUAGQCGAB0AtQAWAMMAFgDEABYA"
+    "xQAWAMYAFgDHABYAyAAWAMkAFgDY/+UA2f/lANr/5QDb/+UBBAAWAQYAFgES/+UBFP/lAWL/5QAfACUAHAAp//MALgATADEADwA8ABAAPgAaAD"
+    "8AGABAABUAQQAaALX/8wDD//MAxP/zAMX/8wDG//MAx//zAMj/8wDJ//MA2AAPANkADwDaAA8A2wAPAPEAGgDyABoBBP/zAQb/8wESAA8BFAAP"
+    "ATcAEAFiAA8BbAAQAW4AEAAEAD4AGgBBABoA8QAaAPIAGgANAA8AFAAn/+0AvAAUAL0AFAC+ABQAvwAUAMAAFADBABQAwgAUAOb/7QD1/+0BAw"
+    "AUAQUAFAABAAwAHwABAIb/eAAEAAb/0QAH/+EACQAfAAz/yQAGABgAHAAk/74AJf/aACYAHAA//9EAQAAcAAEANAAUAAIAJv/tAC4AGwAEABj/"
+    "xwAkABMAOP/MAED/7QAGACP/5AAk/6cAJf/RADT/6wA//9QAQAAUAAIAJf/kADIAOAACACQAEQAlABIAAwAk/9oAJf/kACb/7QABAC7/6wABAC"
+    "UAEwAFABf/5AAk/+QAJf/tACb/7QCW/7oAAgAzADcANQAfAAEAJf/kAAEAJf/tAAkAGP+YACMAEQAkACYAJQAcAC4AEwA1/74AOP/HADr/xwCW"
+    "/4MAAgAYABUAJP/tAAIANAAcAD8ADAACAxAABAAABCAGRgAYABAAAP/4AAAAAAAAAAD/8QAAAAAAAAAAAAAAAP/H/74AAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAA//QAAAAA/77/tAAAAAD/7//tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/5P/aAAAAAAAAAAD/7QAAAAAAAP/a/9H/"
+    "7QAAAAD/2wAAABP/6AAAAAAAAAAA/9j/1gAA/77/vgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/uv/ZAAAAAAAA/+QAAAAAAAAAAAAAAA"
+    "AAAAAA/+T/6wAAAAAAAAAAAAAAAAAAAAAAAP/0//UAAAAAAAAAAAAA/9r/yAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/+oAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/R/7QAAAAAAAAAAAAA/+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/7//tAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAP/pAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/+0AAAAA//YAAP/t/8gAAAARAAAAAAAAAAAAAAAAAAAAAP/tAAAAAAAAAAAA"
+    "GAAAAAAAAAAAAAAAAAAAAAAAAP/kAAAAAAAA/+QAAAAAAAAAAAAAAAAAAAAA/+T/5AAAAAAAAAAA/6r/2v/H/77/xwAA/9r/vgAAAAAAAP+9AB"
+    "4AEwAAAAD/qv/R/7T/vv/a/93/xAAA/+0AAAAA/6sAEwAAAAAAAAAA/+sAAAAS/+0AAAAAAAAAAAAAAAD/7QAA//AAAAAAAAAAAAAAAAAAAAAA"
+    "/+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0AAAAAAAAAAAAAP/rAAD/6QAAAAAAAAAAAAAAAAAAAAwAAAAcAAAAAA"
+    "AAAAD/2wAMABwAAP/tAAAAAAAA/9oAAAAA/6D/owAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/0f/kAAAAAQCGAA8AEQASABMAFwAaAB0A"
+    "IAAiACMAJwAoACsALQAuADAANQA2ADkAOwA8AD0APgBBAEIASgBLAE0ATgBSAIMAhQCWALAAtQC2ALoAuwC8AL0AvgC/AMAAwQDCAMMAxADFAM"
+    "YAxwDIAMkAygDLAMwAzQDOAM8A0ADRANIA0wDUANUA1gDXAN0A3gDfAOAA4QDiAOMA5ADlAOYA5wDtAO4A7wDwAPEA8gD0APUA9gD3APgBAwEE"
+    "AQUBBgEHAQgBCQEKAQsBDAENAQ4BEQETARUBFgEXARgBGgEeASABIgEkASYBJwEoASkBKgE0ATUBNwE5AToBPAE+AT8BQAFBAUUBRgFIAUoBSw"
+    "FqAWwBbgACAFsADwAPAAQAEQARAAsAEgASAAMAEwATAAIAFwAXAAYAGgAaABYAHQAdAAMAIAAgABIAIgAiABAAIwAjAAoAJwAnABEAKAAoAA8A"
+    "KwArAAkALQAtAAEALgAuABUAOQA5ABcAOwA7AAcAPAA8AA4APQA9AAUAPgA+AA0AQQBBAA0AQgBCAAwASgBKABMASwBLAAgATQBNABMATgBOAA"
+    "gAUgBSAAgAgwCDAAgAhQCFAAgAlgCWAAIAsACwABYAtQC1AAEAtgC2AAMAugC6AAIAuwC7AAEAvADCAAQAygDKAAsAywDLAAkAzADPAAIA0ADT"
+    "AAEA1ADXAAYA3QDhAAMA4gDlAAoA5gDmABEA7QDwAAUA8QDyAA0A9AD0AAcA9QD1ABEA9gD2AA8A9wD3AAwA+AD4AAMBAwEDAAQBBQEFAAQBBw"
+    "EHAAIBCAEIAAEBCQEJAAIBCgEKAAEBCwELAAIBDAEMAAEBDQENAAIBDgEOAAEBEQERAAYBEwETAAYBFQEVAAsBFgEWAAkBFwEXAAsBGAEYAAkB"
+    "GgEaAAcBHgEeAAUBIAEgAAUBIgEiAAUBJwEnAA8BKAEoAAwBKQEpAA8BKgEqAAwBNAE0ABABNQE1ABQBNwE3AA4BOgE6ABIBPAE8ABIBPgE+AA"
+    "MBPwE/ABUBQAFAAAMBQQFBABQBRQFFAAsBRgFGAAkBSAFIAAcBSgFLABABagFqAAcBbAFsAA4BbgFuAA4AAgBSAA8ADwAEABEAEQACABUAFQAC"
+    "AB0AHQACAB8AHwACACIAIgANACcAJwAOACgAKAAPACkAKQADACsALQABAC8ALwAMADEAMQAGADYANgAIADcANwABADkAOQABADsAOwAHADwAPA"
+    "ALAD0APQAFAD4APgAKAEEAQQAKAEIAQgAJALIAsgABALUAtQADALYAtgABALoAugACALsAuwABALwAwgAEAMMAyQADAMoAygACAMsAywABANAA"
+    "0wABANgA2wAGAN0A4QACAOYA5gAOAOcA5wAIAOgA7AABAO0A8AAFAPEA8gAKAPQA9AAHAPUA9QAOAPYA9gAPAPcA9wAJAQMBAwAEAQQBBAADAQ"
+    "UBBQAEAQYBBgADAQgBCAABAQoBCgABAQwBDAABAQ4BDgABARIBEgAGARQBFAAGARUBFQACARYBFgABARcBFwACARgBGAABARoBGgAHARwBHAAF"
+    "AR4BHgAFASABIAAFASIBIgAFASQBJAAIASYBJgAIASgBKAAJASoBKgAJAS0BLQACAS4BLgAMAS8BLwACATABMQAMATQBNAANATcBNwALATkBOQ"
+    "AIAT8BPwABAUEBQQABAUQBRQACAUYBRgABAUgBSAAHAUoBSwANAWIBYgAGAWoBagAHAWwBbAALAW4BbgALAAQAAAABAAgAAQAMADQABAC2ATAA"
+    "AgAGAUwBTwAAAVEBWwAEAV4BYQAPAWMBZAATAWYBaQAVAW8BcAAZAAIAFQAPAA8AAAARABMAAQAVABcABAAZABoABwAcAB0ACQAgACMACwAnAC"
+    "kADwArAC0AEgAvADAAFQAzADcAFwA6AD0AHABBAEIAIAC8APgAIgEDARMAXwEVASEAcAEjASsAfQEtAT4AhgFAAUsAmAFiAWIApAFqAWoApQFs"
+    "AW4ApgAbAAALQgAAC0gAAAtOAAALVAAAC1oAAQBuAAALYAACCoQAAAtaAAALYAACCooAAAtmAAALbAAAC3IAAAt4AAALfgAAC4QAAAuKAAALkA"
+    "AAC5YAAAxCAAMAdAADAHQAAAucAAALogAAC6gAAAuuAAEAAAKYAAEA3QAAAKkG9AAABvoHAAXOAAAJdgAABUoAAAk0AAAHMAAAB0IHSAlkAAAI"
+    "jAAABVAAAAVWAAAHnAAAB6IHqAlMAAAFXAAACM4I1AjaAAAI5gAACDgAAAViB2YHbAdyCNQAAAkQAAAJlAAAB8wAAAmgAAAItgAACA4IFAgaCC"
+    "AFaAAABtYAAAVuAAAIXAAABwYAAAcMBxIF2gAACYIAAAk6CUAJRgAABXQAAAdUB1oImAAACOwAAAV6AAAIRAAACVgAAAWAAAAIvAjCCMgAAAWG"
+    "AAAFjAAACPIAAAhEAAAFkgd+B4QHigWYAAAJHAAACb4AAAfSAAAJ0AnWCOAAAAcGB/wIAggIBZ4AAAbEAAAJvgAACGgAAAWkAAAG+gcABaoAAA"
+    "b6BwAFsAAABvoHAAW2AAAG+gcABbwAAAb6BwAFwgAABvoHAAXIAAAG+gcAB94AAAcMBxIGoAAABwwHEgasAAAHDAcSBu4AAAcMBxIGsgAABwwH"
+    "EgfqAAAHDAcSBqYAAAcMBxIFzgAABdQAAAXaAAAF4AAABeYAAAdCB0gF7AAAB0IHSAXyAAAHQgdIByQAAAdCB0gF+AAAB1QHWgX+AAAHVAdaBg"
+    "QAAAdUB1oHKgAAB1QHWgYKAAAHogeoBhAAAAeiB6gGFgAAB6IHqAYcAAAHogeoBiIAAAmyCbgGKAAACbIJuAYuAAAJsgm4BjQAAAmyCbgGOgAA"
+    "CDgAAAZAB2YHbAdyBkYHZgdsB3IGTAdmB2wHcgZSB2YHbAdyBlgHZgdsB3IGXggUCBoIIAZkCBQIGgggBmoIFAgaCCAGcAgUCBoIIAZ2AAAG1g"
+    "AABnwAAAhEAAAGggd+B4QHigaIB34HhAeKBo4HfgeEB4oGlAd+B4QHigaaB34HhAeKBqAH/AgCCAgGpgf8CAIICAasB/wIAggIBrIH/AgCCAgG"
+    "uAAABsQAAAa+AAAGxAAABsoAAAfMAAAG4gAAB9IAAAbQAAAG1gAABtwAAAhcAAAG4gAACGgAAAkiAAAJKAAABugAAAb6BwAG7gAABwwHEgb0AA"
+    "AG+gcABwYAAAcMBxIHGAAAB0IHSAceAAAHVAdaByQAAAdCB0gHKgAAB1QHWgcwAAAHQgdIBzYAAAdUB1oHPAAAB0IHSAdOAAAHVAdaB2AHZgds"
+    "B3IHeAd+B4QHigeQAAAHogeoB5YAAAmyCbgHnAAAB6IHqAeuAAAJdgAAB7QAAAmCAAAHugAACXYAAAfAAAAJggAAB8YAAAfMAAAIUAAAB9IAAA"
+    "fYCBQIGgggB94H/AgCCAgH5AgUCBoIIAfqB/wIAggIB/AIFAgaCCAH9gf8CAIICAgOCBQIGgggCCYAAAg4AAAILAAACEQAAAgyAAAIOAAACD4A"
+    "AAhEAAAISgAACFwAAAhQAAAIaAAACFYAAAhcAAAIYgAACGgAAAhuAAAIdAAACHoAAAiMAAAIgAAACOwAAAiGAAAIjAAACJIAAAjsAAAImAAACJ"
+    "4AAAjOCNQIpAAACLwIwgiqAAAIsAAACLYAAAi8CMIIyAAACM4I1AjaAAAJ0AnWCOAAAAjmAAAI7AAACPIAAAj4AAAI/gAACRAAAAkEAAAJHAAA"
+    "CQoAAAkQAAAJFgAACRwAAAkiAAAJKAAACS4AAAk0AAAJOglACUYAAAlMAAAJUgAACVgAAAleAAAJZAAACWoAAAlwAAAJdgAACXwAAAmCAAAJlA"
+    "AACYgAAAm+AAAJjgAACZQAAAmaAAAJoAAACaYAAAmgAAAJpgAACawAAAmyCbgJvgAACcQAAAnQCdYJygAACdAJ1gncAAAJ0AnWCdwAAAABAU0C"
+    "nAABAVQCnAABAVQAAAABAT8AAAABAX4CnAABAVgCnAABATcCnAABARwB8AABAR4DHAABARwAAAABAbsB8AABAbsAAAABAR8B8AABAN0B8AABAQ"
+    "QB8AABAVkDcwABAVkDUQABAVkDYwABAVkDHAABATQDdQABAYADdQABAVkDTQABAWUCnAABAWX/RQABARgB8AABARP/RQABAQoDdQABAVYDdQAB"
+    "AS8DcwABAPkC2AABAUAC1wABARwC1gABAMIDdQABAQ4DdQABAOcDcwABAOcDYwABAH4C2AABAMUC1wABAKEC1gABAKECzwABAW0DUQABAVkDdQ"
+    "ABAaUDdQABAX4DcwABAX4DUQABAX4DYwABAScDdQABAXMDdQABAUwDcwABAUwDYwABAX8DdQABATECsQABAPwC2AABAUMC1wABAR8C1gABAR8C"
+    "sQABAR8CzwABAPoC2AABAUEC1wABAR0C1gABAR0CzwABASgC1wABAQQCzwABAQMAAAABATADbQABAVgDYwABAVgAAAABATcDbQABAQwC0AABAV"
+    "kDUwABAR0CsQABAVkCnAABAVkAAAABAo4AAAABAR0B8AABARUAAAABAgYAAAABAS8DTQABARwCnAABAS8DYwABARwCzwABAS8CnAABARsB8AAB"
+    "AS8DbQABASIAAAABAgoAAAABARwC0AABARsAAAABAf0ACgABAZwDgwABAugCnAABAX4AAAABArAACgABAU8C1wABAikB8AABAR8AAAABAgQACg"
+    "ABAOcDTQABAKECnAABAOcCnAABAOUAAAABAUsAAAABAYwDdQABATwC1wABAWUDYwABARgCzwABAVcDdQABAUkAAAABAQsAAAABAUwDTQABAR0C"
+    "nAABAUwDXQABAR0DIAABAWoDgwABAU0C1wABAiYB8AABAR0AAAABAgEACgABAUwCnAABAoMCnAABAUwAAAABAbgAAAABAZQDdQABAVUC1wABAW"
+    "0DbQABAUIAAAABATEC0AABAR4AAAABAV4DdQABATAC1wABATcDYwABATcAAAABAQwCzwABAQIAAAABAXMCnAABAXMAAAABAXIDUwABASkCsQAB"
+    "AXIDYwABAV4AAAABASkCzwABASkB8AABAUQDBgABAPb/BQABAJD/BQABATUDbQABATUAAAABAIECqAABANUCmgABAKcAAAABAQ0CnAABATMCnA"
+    "ABAQ0AAAABAO8AAAABAW0CnAABASv/BQABATEB8AABAQf/BQABAVoDdQABAQEC1wABATMDbQABAUcAAAABAN0C0AABAIAAAAABAaQCnAABAa4A"
+    "AAABAU0DbQABAVcAAAABASoDHAABAi4ClwABASoAAAABAUoCnAABASj/BQABARwDHAABAQX/BQABAXICnAABAUf/BQABAWUDbQABAWUAAAABAR"
+    "gC0AABARMAAAABAUn/RQABAQv/RQABATACnAABATL/BQABATUCnAABAR7/BQABAKEB8AABAJcAAAABAQ8ACgABAQwB8AABAPT/BQABAO//RQAB"
+    "AL4B8AABAQMCzwABANj/BQAGABAAAQAKAAAAAQAMAAwAAQAUACoAAQACAVQBVwACAAAACgAAABAAAQBsAAAAAQCFAAAAAgAGAAwAAQBs/0UAAQ"
+    "Bu/wUABgAQAAEACgABAAEADAAMAAEAPAEIAAEAFgFMAU0BTgFPAVEBUwFVAVYBWAFZAVoBWwFeAV8BYAFhAWMBZAFoAWkBbwFwABYAAABaAAAA"
+    "YAAAAGYAAABsAAAAcgAAAHgAAAByAAAAeAAAAH4AAACEAAAAigAAAJAAAACWAAAAnAAAAKIAAACoAAAArgAAAVoAAAC0AAAAugAAAMAAAADGAA"
+    "EARAHwAAEARgKcAAEAkAHwAAEAkAKcAAEAxQHwAAEAxQKcAAEApwHwAAEApwKcAAEARwHwAAEARwKcAAEAiwHwAAEAkwKcAAEAngHwAAEAsAKc"
+    "AAEAlgHwAAEAhQHwAAEAhQKcAAEAuQHwAAEAuQKcABYALgA0ADoAQABGAEwAUgBYAF4AZABqAHAAdgB8AIIAiACOAJQAmgCgAKYArAABAGgC1w"
+    "ABAG0DdQABAJACsQABAJADUwABAMUC0AABAMUDbQABAMUC1gABAMUDcwABAKcCzwABAKcDYwABAEcCzwABAEcDYwABAGgC2AABAG4DdQABAM4C"
+    "1wABAM4DgwABAJYCnAABAJYDTQABAIUDIAABAIUDXQABALkCsQABALkDUQAAAAEAAAAKAEoAvAADREZMVAAUZ3JlawAUbGF0bgAYAA4AAAAKAA"
+    "FNT0wgACAAAP//AAgAAAABAAIAAwAFAAYABwAIAAD//wABAAQACWFhbHQAOGNhc2UAQGNjbXAARmZyYWMATmxvY2wAVG9yZG4AWnBudW0AYHN1"
+    "cHMAZnRudW0AbAAAAAIAAAABAAAAAQAPAAAAAgACAAUAAAABAAoAAAABAAgAAAABAAsAAAABAA0AAAABAAkAAAABAA4AEAAiAMQA8gJCAkICiA"
+    "PgA+AC0gL0AxQDUAOOA7ADyAPgAAEAAAABAAgAAgBOACQA+QD+AP8BAAEBAQIAVwBmAFcAZgAFAAYABwAIAAkACgALAAwADQAOAUkBagFLAU0B"
+    "TwFTAVYBWQFbAV8BYQFkAWcBaQFuAXAAAQAkAAUACgALAAwADQAOAA8AHQApADcA+QD6APsA/AD9AP4A/wEAAQEBAgFHAUgBSgFMAU4BUQFVAV"
+    "gBWgFeAWABYwFmAWgBbQFvAAMAAAABAAgAAQI+AAQADgAUABoAIAACAGUA+gACAF4A+wACAF8A/AACAP0BXQAGAAAABAAOACAAXABuAAMAAAAB"
+    "ACYAAQA0AAEAAAADAAMAAAABABQAAgAaACIAAQAAAAQAAQABADEAAQACAVQBZgABAAsBTAFOAVEBVQFYAVoBXgFgAWMBaAFvAAMAAQK4AAECuA"
+    "AAAAEAAAADAAMAAQASAAECpgAAAAEAAAAEAAEAZgAPABAAEQASABMAFAAVABYAFwAYABkAGgAbABwAHQAeAB8AIAAhACIAIwAkACUAJgAnACgA"
+    "lgCkAKcAsACzALQAugC8AL0AvgC/AMAAwQDCAMoAzADNAM4AzwDUANUA1gDXANwA3QDeAN8A4ADhAOIA4wDkAOUA5gDzAPUA9gD4AQMBBQEHAQ"
+    "kBCwENAQ8BEQETARUBFwEZARsBHQEfASEBIwElAScBKQErAS0BLwEyATQBNgE4AToBPAE+AUABQgFEAUUBRwFJAUoBSwABAAAAAQAIAAIAIAAN"
+    "AWIBTQFPAVMBVgFZAVsBXwFhAWQBZwFpAXAAAQANADEBTAFOAVEBVQFYAVoBXgFgAWMBZgFoAW8ABgAAAAIACgAcAAMAAAABAXQAAQAkAAEAAA"
+    "AGAAMAAQASAAEBYgAAAAEAAAAHAAEADAFNAU8BUwFWAVkBWwFfAWEBZAFnAWkBcAABAAAAAQAIAAIADgAEAUkBagFLAW4AAQAEAUcBSAFKAW0A"
+    "AQAAAAEACAACAA4ABABlAF4AXwFdAAIAAQAGAAkAAAAEAAAAAQAIAAEALAACAAoAIAACAAYADgBoAAMAhgAJAGkAAwCGAAcAAQAEAGoAAwCGAA"
+    "kAAQACAAYACAAGAAAAAgAKACQAAwABAHwAAQASAAAAAQAAAAwAAQACAA8AKQADAAEAYgABABIAAAABAAAADAABAAIAHQA3AAEAAAABAAgAAgAO"
+    "AAQAVwBmAFcAZgABAAQADwAdACkANwABAAAAAQAIAAEABv8MAAIAAQD5AQIAAAABAAAAAQAIAAEABgD0AAIAAQAFAA4AAAABAAAAAQAIAAIAHg"
+    "AMAU0BTwFTAVYBWQFbAV8BYQFkAWcBaQFwAAEADAFMAU4BUQFVAVgBWgFeAWABYwFmAWgBbwAAAAAAAQAAAAA="
+)
 
 
 if __name__ == "__main__":

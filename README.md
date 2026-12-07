@@ -2,7 +2,7 @@
 
 A training game for new analysts at the Telfer Capital Fund (ADM 4357 final project). It has 14 mini-games
 in three tracks (stock selection, portfolio management and risk), built on the fund's March 2026 IPS and
-a factor-screen backtest of Canadian stocks.
+a factor-screen backtest of Canadian stocks: eight full market periods (2008-2023) plus a price-only test of every year since 2008.
 
 **Play in your browser:** open this repository's GitHub Pages address (Settings → Pages). Nothing to install.
 The first visit takes 10–30 seconds to load. Click the game before typing.
@@ -29,3 +29,7 @@ from annual reports, entered by hand. Delisted companies use approximate built-i
 - Analysis: copy `analysis/*` next to `desktop/TCF_Time_machine.py`, `pip install pandas matplotlib`, run `python3 tcf_factor_backtest.py`
 
 Group: Abigail, Doga, Prionty, Subangki Velmahiban.
+
+## Font
+
+The game uses Atkinson Hyperlegible (Braille Institute), embedded in the code and used under the SIL Open Font License 1.1 - see `fonts/OFL-AtkinsonHyperlegible.txt`.
