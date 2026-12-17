@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TCF Analyst Academy</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #140b22; color: #e9dcf7;
+    font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  #wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100%; padding: 12px; box-sizing: border-box; }
+  #stage { position: relative; width: min(100%, calc((100vh - 70px) * 1024 / 704)); aspect-ratio: 1024 / 704; }
+  canvas { width: 100%; height: 100%; display: block; image-rendering: auto; outline: none;
+    border-radius: 8px; box-shadow: 0 0 0 2px #6d3fa8, 0 10px 40px rgba(0,0,0,.5); background: #1c1030; }
+  #load { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; text-align: center; border-radius: 8px; background: #1c1030; }
+  #load h1 { margin: 0; font-size: clamp(22px, 4vw, 40px); letter-spacing: 1px; }
+  #load h1 span { color: #ff6ec4; }
+  #bar { width: 60%; height: 8px; background: #2d1b4a; border-radius: 4px; overflow: hidden; }
+  #bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #b06cf0, #ff6ec4); transition: width .3s; }
+  #msg { font-size: 14px; color: #b9a6d6; max-width: 70%; }
+  #foot { font-size: 12px; color: #8f7bb0; margin-top: 8px; text-align: center; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="stage">
+    <canvas id="canvas" tabindex="0" width="1024" height="704"></canvas>
+    <div id="load">
+      <h1>TCF ANALYST <span>ACADEMY</span></h1>
+      <div id="bar"><i></i></div>
+      <div id="msg">Loading Python in your browser (first visit takes 10-30 seconds)...</div>
+    </div>
+  </div>
+  <div id="foot">Telfer Capital Fund analyst training - ADM 4357. Click the game before typing. Your progress is saved in this browser; download your report from MY REPORT.</div>
+</div>
+<script src="pyodide/pyodide.js"></script>
+<script>
+const GAME_DIR = "/home/pyodide/tcf";
+const bar = document.querySelector("#bar i"), msg = document.getElementById("msg");
+const step = (pct, text) => { bar.style.width = pct + "%"; if (text) msg.textContent = text; };
+let FS = null;
+
+// called from Python after every saved report: keep the reports folder in this browser (IndexedDB)
+let syncTimer = null;
+window.tcfSync = () => {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { if (FS) FS.syncfs(false, err => { if (err) console.warn("sync", err); }); }, 400);
+};
+// called from Python: download a report file
+window.tcfDownload = async (name, text) => {
+  const type = name.endsWith(".html") ? "text/html" : "text/plain";
+  try {                                                     // inside claude.ai the page must ask the viewer first
+    const dl = window.claude ? await window.claude.use("downloads") : null;
+    if (dl) { await dl.save({ filename: name, data: new Blob([text], { type }) }); return; }
+  } catch (e) { console.warn("download capability", e); }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: name.endsWith(".html") ? "text/html" : "text/plain" }));
+  a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+};
+
+async function fetchBytes(name) {          // runtime files are stored base64 so any static host serves them
+  const bin = atob((await fetchText(name)).trim());
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+async function fetchText(name) {
+  const r = await fetch(name, { cache: "no-cache" });
+  if (!r.ok) throw new Error(name + " " + r.status);
+  return await r.text();
+}
+
+(async () => {
+  try {
+    step(5);
+    // Python runtime is shipped with the page (pyodide/ folder); the jsdelivr CDN is the fallback
+    let indexURL = new URL("pyodide/", location.href).href;
+    if (typeof loadPyodide === "undefined") {
+      indexURL = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/";
+      await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = indexURL + "pyodide.js";
+        sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); });
+    }
+    if (indexURL.indexOf("cdn.jsdelivr") < 0) {
+      // binary runtime files are shipped as base64 text (served by any host); hand them to Pyodide as if fetched
+      const packed = { "python_stdlib.zip": "pyodide/python_stdlib.b64.txt",
+                       "pygame_ce-2.4.1-cp312-cp312-pyodide_2024_0_wasm32.whl": "pyodide/pygame_ce.b64.txt" };
+      const realFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const u = String(input && input.url ? input.url : input);
+        const name = u.split("?")[0].split("/").pop();
+        if (packed[name]) return new Response(await fetchBytes(packed[name]), { headers: { "Content-Type": "application/octet-stream" } });
+        return realFetch(input, init);
+      };
+    }
+    step(20);
+    const py = await loadPyodide({ indexURL });
+    FS = py.FS; window.tcfPy = py;
+    step(40, "Loading pygame...");
+    const canvas = document.getElementById("canvas");
+    py.canvas.setCanvas2D(canvas);
+    await py.loadPackage("pygame-ce");
+    step(70, "Loading the game and market data...");
+    FS.mkdirTree(GAME_DIR + "/TCF_Reports");
+    FS.mount(FS.filesystems.IDBFS, {}, GAME_DIR + "/TCF_Reports");
+    await new Promise(res => FS.syncfs(true, () => res()));      // restore saved progress
+    FS.writeFile(GAME_DIR + "/TCF_Time_machine.py", await fetchText("TCF_Time_machine.py.txt"));
+    try { FS.writeFile(GAME_DIR + "/tcf_yahoo_cache.json", await fetchText("tcf_yahoo_cache.json")); }
+    catch (e) { console.warn("No frozen Yahoo file - using built-in data", e); }
+    step(95, "Starting...");
+    document.getElementById("load").style.display = "none";
+    canvas.focus();
+    canvas.addEventListener("click", () => canvas.focus());
+    await py.runPythonAsync(`
+import os, sys, runpy
+os.chdir("${GAME_DIR}")
+sys.argv = ["TCF_Time_machine.py"]
+tcf = runpy.run_path("${GAME_DIR}/TCF_Time_machine.py", run_name="__main__")
+`);
+    window.tcfReady = true;
+  } catch (e) {
+    console.error(e);
+    document.getElementById("load").style.display = "flex";
+    step(100, "Could not start the game: " + e.message + ". Try Chrome or Edge, and reload the page.");
+  }
+})();
+</script>
+</body>
+</html>
